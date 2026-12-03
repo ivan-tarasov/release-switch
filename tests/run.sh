@@ -2884,6 +2884,93 @@ grep -q "data is missing in fixture; the slot keeps its own" "$WORK/copy.log" ||
 [ "$(cat "$SLOT/shared/data/note.txt")" = "slot data" ] || fail "a missing source path changed the slot's data"
 check "copy-from replaced the slot's data/ with production's, kept its .env, logged it, and refused production, other sources, .env, unknown paths, a pipe and a held lock"
 
+step "copy-from copies a SQLite database with SQLite, while production writes to it"
+if php -r 'exit(extension_loaded("pdo_sqlite") ? 0 : 1);'; then
+    # Prints the first column of each row of SQL $2 on SQLite database $1.
+    sql() {
+        # shellcheck disable=SC2016 # PHP code, not shell.
+        php -r '$d = new PDO("sqlite:" . $argv[1]);
+            foreach ($d->query($argv[2]) as $row) { echo $row[0], "\n"; }' "$1" "$2"
+    }
+    # Opens SQLite database $1 in WAL mode with no checkpoints, adds 200 rows that stay in the -wal
+    # file, touches $2, then adds a row every 5 ms until file $3 shows up (30 seconds at most).
+    cat > "$WORK/writer.php" <<'EOF'
+<?php
+$d = new PDO("sqlite:" . $argv[1]);
+$d->exec("PRAGMA journal_mode=WAL");
+$d->exec("PRAGMA wal_autocheckpoint=0");
+$d->exec("INSERT INTO t (v) SELECT 'wal' FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT i FROM n)");
+touch($argv[2]);
+$end = time() + 30;
+while (!file_exists($argv[3]) && time() < $end) {
+    $d->exec("INSERT INTO t (v) VALUES ('live')");
+    usleep(5000);
+}
+EOF
+    conf="$SLOT/current/deploy.conf"
+    cp "$conf" "$WORK/slot-deploy.conf"
+    printf 'SHARED+=(db/app.sqlite db/notes.sqlite)\n' >> "$conf"
+    mkdir -p "$BASE/shared/db" "$SLOT/shared/db"
+    sql "$BASE/shared/db/app.sqlite" "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+    printf 'plain text, not a database\n' > "$BASE/shared/db/notes.sqlite"
+    printf 'slot db\n' > "$SLOT/shared/db/app.sqlite"
+    printf 'old wal\n' > "$SLOT/shared/db/app.sqlite-wal"
+    printf 'old shm\n' > "$SLOT/shared/db/app.sqlite-shm"
+    rm -f "$WORK/writer.ready" "$WORK/writer.stop"
+    php "$WORK/writer.php" "$BASE/shared/db/app.sqlite" "$WORK/writer.ready" "$WORK/writer.stop" &
+    writer=$!
+    for _ in $(seq 100); do
+        [ ! -e "$WORK/writer.ready" ] || break
+        sleep 0.1
+    done
+    [ -e "$WORK/writer.ready" ] || fail "the SQLite writer did not start"
+    [ -s "$BASE/shared/db/app.sqlite-wal" ] || fail "production's rows are not in its -wal file"
+    before="$(sql "$BASE/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'live'")"
+    deploy fixture@s1 copy-from fixture db/app.sqlite db/notes.sqlite --yes > "$WORK/copy.log" 2>&1 \
+        || { cat "$WORK/copy.log"; fail "copy-from of a SQLite database failed"; }
+    cat "$WORK/copy.log"
+    kill -0 "$writer" 2> /dev/null || fail "the SQLite writer stopped before the copy ended"
+    touch "$WORK/writer.stop"
+    wait "$writer" || fail "the SQLite writer failed"
+    grep -qE "^ +[0-9.]+[A-Z]?  db/app.sqlite \(SQLite database, copied with SQLite\)$" "$WORK/copy.log" \
+        || fail "copy-from does not list db/app.sqlite as a SQLite database"
+    grep -qE "^ +[0-9.]+[A-Z]?  db/notes.sqlite$" "$WORK/copy.log" || fail "copy-from does not list db/notes.sqlite as a plain file"
+    grep -q "Copied db/app.sqlite with SQLite (integrity_check ok)" "$WORK/copy.log" || fail "copy-from does not say it copied with SQLite"
+    grep -q "Copied into fixture@s1: db/app.sqlite, db/notes.sqlite" "$WORK/copy.log" || fail "copy-from does not say what it copied"
+    [ ! -e "$SLOT/shared/db/app.sqlite-wal" ] && [ ! -e "$SLOT/shared/db/app.sqlite-shm" ] \
+        || fail "copy-from left the slot's old -wal or -shm, or copied production's"
+    [ -z "$(find "$SLOT/shared/db" -name '*.copy-from.*')" ] || fail "copy-from left a temp copy behind"
+    cmp -s "$BASE/shared/db/notes.sqlite" "$SLOT/shared/db/notes.sqlite" || fail "a plain .sqlite file was not copied as is"
+    [ "$(sql "$SLOT/shared/db/app.sqlite" "PRAGMA integrity_check")" = ok ] || fail "the copied database fails integrity_check"
+    [ "$(sql "$SLOT/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'wal'")" = 200 ] \
+        || fail "the copy lacks the rows that were in production's -wal file"
+    [ "$(sql "$SLOT/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'live'")" -ge "$before" ] \
+        || fail "the copy lacks rows written before it started"
+    check "copy-from copied a SQLite database in WAL mode while it was written to: rows from the -wal file, integrity_check ok, old -wal and -shm gone; a plain .sqlite file copied as is"
+
+    step "copy-from leaves the slot's database as it was when the SQLite copy fails"
+    cp "$SLOT/shared/db/app.sqlite" "$WORK/slot-app.sqlite"
+    rm -f "$BASE/shared/db/app.sqlite"*
+    sql "$BASE/shared/db/app.sqlite" "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+    sql "$BASE/shared/db/app.sqlite" "INSERT INTO t (v) SELECT printf('%.200c', 'x') FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600) SELECT i FROM n)"
+    dd if=/dev/urandom of="$BASE/shared/db/app.sqlite" bs=4096 seek=5 count=3 conv=notrunc 2> /dev/null
+    if deploy fixture@s1 copy-from fixture db/app.sqlite --yes > "$WORK/copy.log" 2>&1; then
+        cat "$WORK/copy.log"
+        fail "copy-from of a corrupt SQLite database did not fail"
+    fi
+    cat "$WORK/copy.log"
+    grep -qE "(SQLite could not copy db/app.sqlite|the copy of db/app.sqlite failed PRAGMA integrity_check) \(.+\); the slot's db/app.sqlite is unchanged" \
+        "$WORK/copy.log" || fail "no message for a corrupt SQLite database"
+    cmp -s "$WORK/slot-app.sqlite" "$SLOT/shared/db/app.sqlite" || fail "a failed SQLite copy changed the slot's database"
+    [ -z "$(find "$SLOT/shared/db" -name '*.copy-from.*')" ] || fail "a failed SQLite copy left a temp copy behind"
+    [ ! -e "$SLOT/.deploy.lock" ] || fail "a failed SQLite copy left the lock behind"
+    cp "$WORK/slot-deploy.conf" "$conf"
+    rm -rf "$BASE/shared/db" "$SLOT/shared/db"
+    check "copy-from of a corrupt SQLite database failed with a message and left the slot's database, its folder and the lock as they were"
+else
+    check "skipped: PHP has no pdo_sqlite, so the SQLite copy-from cases did not run"
+fi
+
 step "copy-from asks on a terminal"
 # Types keys $2 into the terminal once text $1 shows in log $LOG one more time than in the pairs
 # before it, for each pair; waits 30 seconds at most for each text. Stops once the command has

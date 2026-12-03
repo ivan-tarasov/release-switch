@@ -951,8 +951,16 @@ It holds the slot's lock for the whole copy. Each path is copied to a temp name 
 renamed into place, so a failed copy never leaves half a file; a path missing in production keeps
 the slot's own, with a warning. The slot's `deploy.log` gets a `copy-from` line.
 
-A SQLite file is a safe copy only while production is idle: a write during the copy can leave the
-copy broken. For MySQL or Postgres this copies files only (like `storage/`), not the database.
+A path that is a SQLite database (a file that starts with the SQLite header) is copied with SQLite
+itself, not `cp`: `VACUUM INTO` a temp file through PHP's `pdo_sqlite` (`PHP_BIN`), then
+`PRAGMA integrity_check` on the copy, then a rename into place. So the copy is safe while production
+writes to it, and it has the rows still in production's `-wal` file. Production's `-wal` and `-shm`
+are not copied, and the slot's old ones are removed. The list and the output say which paths are
+copied as SQLite. Without `pdo_sqlite`, or when the copy or the check fails or runs past
+`STEP_TIMEOUT`, it stops with an error and the slot's file stays as it was. Put the database file
+itself in `SHARED` (`database/database.sqlite`): a database inside a copied folder is copied with
+`cp`, which is safe only while production is idle. For MySQL or Postgres this copies files only
+(like `storage/`), not the database.
 
 The steps of `deploy.conf` see `DEPLOY_SLOT` (`s1`, empty in production) and `DEPLOY_HOST` (the
 host of the check URL, like `s1.example.com`), e.g. to skip a step on staging:
@@ -1072,6 +1080,28 @@ dump counts, so keep few. `--single-transaction` dumps InnoDB tables without loc
 MyISAM tables stay locked for the whole dump. A big dump also needs to fit in `STEP_TIMEOUT`.
 To undo a migration, roll back and load the dump of the release that ran it:
 `gunzip < shared/backups/<release>.sql.gz | mysql <database>`.
+
+For a SQLite database, this `backup()` makes the copy with SQLite itself (`VACUUM INTO`, needs
+`pdo_sqlite`), so it is safe while the site writes, checks it, and keeps the last 5:
+
+```bash
+backup() {
+    [ -z "$DEPLOY_SLOT" ] || return 0
+    local dir="$DEPLOY_BASE/shared/backups"
+    mkdir -p "$dir"
+    rm -f "$dir/$RELEASE_NAME.sqlite"
+    "$PHP_BIN" -r '
+        (new PDO("sqlite:" . $argv[1]))->prepare("VACUUM INTO ?")->execute([$argv[2]]);
+        $check = (new PDO("sqlite:" . $argv[2]))->query("PRAGMA integrity_check")->fetchColumn();
+        exit($check === "ok" ? 0 : 1);
+    ' "$DEPLOY_BASE/shared/database/database.sqlite" "$dir/$RELEASE_NAME.sqlite"
+    gzip -f "$dir/$RELEASE_NAME.sqlite"
+    ls -1t "$dir"/*.sqlite.gz | tail -n +6 | xargs rm -f
+}
+```
+
+To load one back, with the site down and its `-wal` and `-shm` files removed:
+`gunzip < shared/backups/<release>.sqlite.gz > shared/database/database.sqlite`.
 
 Names of the engine are reserved. `deploy.conf` may read engine variables, but a function with the
 name of an engine function (`fail`, `say`, `prune`, ...) or a top-level change to an engine

@@ -2916,26 +2916,30 @@ EOF
     printf 'slot db\n' > "$SLOT/shared/db/app.sqlite"
     printf 'old wal\n' > "$SLOT/shared/db/app.sqlite-wal"
     printf 'old shm\n' > "$SLOT/shared/db/app.sqlite-shm"
-    rm -f "$WORK/writer.ready" "$WORK/writer.stop"
-    php "$WORK/writer.php" "$BASE/shared/db/app.sqlite" "$WORK/writer.ready" "$WORK/writer.stop" &
-    writer=$!
-    for _ in $(seq 100); do
-        [ ! -e "$WORK/writer.ready" ] || break
-        sleep 0.1
-    done
-    [ -e "$WORK/writer.ready" ] || fail "the SQLite writer did not start"
-    [ -s "$BASE/shared/db/app.sqlite-wal" ] || fail "production's rows are not in its -wal file"
-    before="$(sql "$BASE/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'live'")"
+    # Starts writer.php on production's db/app.sqlite; sets writer and before.
+    start_writer() {
+        rm -f "$WORK/writer.ready" "$WORK/writer.stop"
+        php "$WORK/writer.php" "$BASE/shared/db/app.sqlite" "$WORK/writer.ready" "$WORK/writer.stop" &
+        writer=$!
+        for _ in $(seq 100); do
+            [ ! -e "$WORK/writer.ready" ] || break
+            sleep 0.1
+        done
+        [ -e "$WORK/writer.ready" ] || fail "the SQLite writer did not start"
+        [ -s "$BASE/shared/db/app.sqlite-wal" ] || fail "production's rows are not in its -wal file"
+        before="$(sql "$BASE/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'live'")"
+    }
+    start_writer
     deploy fixture@s1 copy-from fixture db/app.sqlite db/notes.sqlite --yes > "$WORK/copy.log" 2>&1 \
         || { cat "$WORK/copy.log"; fail "copy-from of a SQLite database failed"; }
     cat "$WORK/copy.log"
     kill -0 "$writer" 2> /dev/null || fail "the SQLite writer stopped before the copy ended"
     touch "$WORK/writer.stop"
     wait "$writer" || fail "the SQLite writer failed"
-    grep -qE "^ +[0-9.]+[A-Z]?  db/app.sqlite \(SQLite database, copied with SQLite\)$" "$WORK/copy.log" \
+    grep -qE "^ +[0-9.]+[A-Z]?  db/app.sqlite \(SQLite database, copied with SQLite VACUUM INTO\)$" "$WORK/copy.log" \
         || fail "copy-from does not list db/app.sqlite as a SQLite database"
     grep -qE "^ +[0-9.]+[A-Z]?  db/notes.sqlite$" "$WORK/copy.log" || fail "copy-from does not list db/notes.sqlite as a plain file"
-    grep -q "Copied db/app.sqlite with SQLite (integrity_check ok)" "$WORK/copy.log" || fail "copy-from does not say it copied with SQLite"
+    grep -q "Copied db/app.sqlite with SQLite (VACUUM INTO, integrity_check ok)" "$WORK/copy.log" || fail "copy-from does not say it copied with VACUUM INTO"
     grep -q "Copied into fixture@s1: db/app.sqlite, db/notes.sqlite" "$WORK/copy.log" || fail "copy-from does not say what it copied"
     [ ! -e "$SLOT/shared/db/app.sqlite-wal" ] && [ ! -e "$SLOT/shared/db/app.sqlite-shm" ] \
         || fail "copy-from left the slot's old -wal or -shm, or copied production's"
@@ -2947,6 +2951,48 @@ EOF
     [ "$(sql "$SLOT/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'live'")" -ge "$before" ] \
         || fail "the copy lacks rows written before it started"
     check "copy-from copied a SQLite database in WAL mode while it was written to: rows from the -wal file, integrity_check ok, old -wal and -shm gone; a plain .sqlite file copied as is"
+
+    step "copy-from falls back to the SQLite backup API on an old SQLite"
+    if php -r 'exit(method_exists("SQLite3", "backup") ? 0 : 1);'; then
+        rm -f "$BASE/shared/db/app.sqlite"*
+        sql "$BASE/shared/db/app.sqlite" "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+        printf 'old wal\n' > "$SLOT/shared/db/app.sqlite-wal"
+        start_writer
+        DEPLOY_TEST_SQLITE=old deploy fixture@s1 copy-from fixture db/app.sqlite --yes > "$WORK/copy.log" 2>&1 \
+            || { cat "$WORK/copy.log"; fail "copy-from with the backup API failed"; }
+        cat "$WORK/copy.log"
+        kill -0 "$writer" 2> /dev/null || fail "the SQLite writer stopped before the copy ended"
+        touch "$WORK/writer.stop"
+        wait "$writer" || fail "the SQLite writer failed"
+        grep -qE "^ +[0-9.]+[A-Z]?  db/app.sqlite \(SQLite database, copied with SQLite backup API\)$" "$WORK/copy.log" \
+            || fail "copy-from does not list db/app.sqlite as copied with the backup API"
+        grep -q "Copied db/app.sqlite with SQLite (backup API, integrity_check ok)" "$WORK/copy.log" \
+            || fail "copy-from does not say it copied with the backup API"
+        [ ! -e "$SLOT/shared/db/app.sqlite-wal" ] || fail "copy-from left the slot's old -wal"
+        [ "$(sql "$SLOT/shared/db/app.sqlite" "PRAGMA integrity_check")" = ok ] || fail "the backup API copy fails integrity_check"
+        [ "$(sql "$SLOT/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'wal'")" = 200 ] \
+            || fail "the backup API copy lacks the rows that were in production's -wal file"
+        [ "$(sql "$SLOT/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'live'")" -ge "$before" ] \
+            || fail "the backup API copy lacks rows written before it started"
+        check "copy-from on an old SQLite copied with the backup API while production wrote: rows from the -wal file, integrity_check ok"
+    else
+        check "skipped: PHP has no SQLite3::backup(), so the backup API case did not run"
+    fi
+
+    step "copy-from stops with the reason when SQLite cannot copy safely"
+    cp "$SLOT/shared/db/app.sqlite" "$WORK/slot-app.sqlite"
+    if DEPLOY_TEST_SQLITE=none deploy fixture@s1 copy-from fixture db/app.sqlite --yes > "$WORK/copy.log" 2>&1; then
+        cat "$WORK/copy.log"
+        fail "copy-from with neither VACUUM INTO nor the backup API did not fail"
+    fi
+    cat "$WORK/copy.log"
+    grep -q "db/app.sqlite (SQLite database, cannot be copied safely: SQLite 3.26.0 is older than 3.27, no sqlite3)" "$WORK/copy.log" \
+        || fail "copy-from does not list why db/app.sqlite cannot be copied"
+    grep -q "db/app.sqlite cannot be copied safely with .* (SQLite 3.26.0 is older than 3.27, no sqlite3); the slot's db/app.sqlite is unchanged" \
+        "$WORK/copy.log" || fail "no reason when SQLite cannot copy safely"
+    cmp -s "$WORK/slot-app.sqlite" "$SLOT/shared/db/app.sqlite" || fail "a refused SQLite copy changed the slot's database"
+    [ -z "$(find "$SLOT/shared/db" -name '*.copy-from.*')" ] || fail "a refused SQLite copy left a temp copy behind"
+    check "copy-from with neither VACUUM INTO nor the backup API listed and failed with the reason, and left the slot's database as it was"
 
     step "copy-from leaves the slot's database as it was when the SQLite copy fails"
     cp "$SLOT/shared/db/app.sqlite" "$WORK/slot-app.sqlite"

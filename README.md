@@ -952,12 +952,15 @@ renamed into place, so a failed copy never leaves half a file; a path missing in
 the slot's own, with a warning. The slot's `deploy.log` gets a `copy-from` line.
 
 A path that is a SQLite database (a file that starts with the SQLite header) is copied with SQLite
-itself, not `cp`: `VACUUM INTO` a temp file through PHP's `pdo_sqlite` (`PHP_BIN`), then
-`PRAGMA integrity_check` on the copy, then a rename into place. So the copy is safe while production
-writes to it, and it has the rows still in production's `-wal` file. Production's `-wal` and `-shm`
-are not copied, and the slot's old ones are removed. The list and the output say which paths are
-copied as SQLite. Without `pdo_sqlite`, or when the copy or the check fails or runs past
-`STEP_TIMEOUT`, it stops with an error and the slot's file stays as it was. Put the database file
+itself, not `cp`, through PHP (`PHP_BIN`) into a temp file: `VACUUM INTO` when PHP's SQLite is 3.27
+or newer and `pdo_sqlite` is there, else the online backup API, `SQLite3::backup()` (PHP 7.4+, the
+`sqlite3` extension). Then `PRAGMA integrity_check` runs on the copy, and a rename puts it in place.
+So the copy is safe while production writes to it, and it has the rows still in production's `-wal`
+file. Production's `-wal` and `-shm` are not copied, and the slot's old ones are removed. The list
+and the output say which paths are copied as SQLite, and with which method. When neither method is
+there, it stops with the reason (the SQLite version, the missing extension). When the copy or the
+check fails or runs past `STEP_TIMEOUT`, it stops with an error too. Either way the slot's file
+stays as it was. Put the database file
 itself in `SHARED` (`database/database.sqlite`): a database inside a copied folder is copied with
 `cp`, which is safe only while production is idle. For MySQL or Postgres this copies files only
 (like `storage/`), not the database.
@@ -1081,8 +1084,9 @@ MyISAM tables stay locked for the whole dump. A big dump also needs to fit in `S
 To undo a migration, roll back and load the dump of the release that ran it:
 `gunzip < shared/backups/<release>.sql.gz | mysql <database>`.
 
-For a SQLite database, this `backup()` makes the copy with SQLite itself (`VACUUM INTO`, needs
-`pdo_sqlite`), so it is safe while the site writes, checks it, and keeps the last 5:
+For a SQLite database, this `backup()` makes the copy with SQLite itself, so it is safe while the
+site writes, checks it, and keeps the last 5. It uses `VACUUM INTO` (SQLite 3.27+, `pdo_sqlite`),
+else `SQLite3::backup()` (PHP 7.4+, `sqlite3`):
 
 ```bash
 backup() {
@@ -1091,8 +1095,17 @@ backup() {
     mkdir -p "$dir"
     rm -f "$dir/$RELEASE_NAME.sqlite"
     "$PHP_BIN" -r '
-        (new PDO("sqlite:" . $argv[1]))->prepare("VACUUM INTO ?")->execute([$argv[2]]);
-        $check = (new PDO("sqlite:" . $argv[2]))->query("PRAGMA integrity_check")->fetchColumn();
+        $old = !extension_loaded("pdo_sqlite") || version_compare(
+            (new PDO("sqlite::memory:"))->query("SELECT sqlite_version()")->fetchColumn(), "3.27", "<");
+        if ($old) {
+            $source = new SQLite3($argv[1], SQLITE3_OPEN_READONLY);
+            $source->busyTimeout(30000);
+            $source->backup($copy = new SQLite3($argv[2])) or exit(1);
+            $check = $copy->querySingle("PRAGMA integrity_check");
+        } else {
+            (new PDO("sqlite:" . $argv[1]))->prepare("VACUUM INTO ?")->execute([$argv[2]]);
+            $check = (new PDO("sqlite:" . $argv[2]))->query("PRAGMA integrity_check")->fetchColumn();
+        }
         exit($check === "ok" ? 0 : 1);
     ' "$DEPLOY_BASE/shared/database/database.sqlite" "$dir/$RELEASE_NAME.sqlite"
     gzip -f "$dir/$RELEASE_NAME.sqlite"

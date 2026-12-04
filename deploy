@@ -888,7 +888,7 @@ on_exit() {
         fi
     fi
 
-    [ -z "$COPY_TMP" ] || rm -rf "$COPY_TMP"
+    [ -z "$COPY_TMP" ] || rm -rf "$COPY_TMP" "$COPY_TMP-journal" "$COPY_TMP-wal" "$COPY_TMP-shm"
     [ -z "$RUN_TMP" ] || rm -rf "$RUN_TMP"
     [ -z "$OPCACHE_FILE" ] || rm -f "$OPCACHE_FILE"
 
@@ -5270,8 +5270,76 @@ is_env_path() {
     return 1
 }
 
+# True when $1 is a file (not a link) that starts with the SQLite header: "SQLite format 3" and a
+# NUL. Reads only those 16 bytes.
+is_sqlite_file() {
+    [ -f "$1" ] || return 1
+    [ ! -L "$1" ] || return 1
+    [ "$(dd if="$1" bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 53514c69746520666f726d6174203300 ]
+}
+
+# Copies SQLite database $1 to $2 with SQLite itself (VACUUM INTO), so a write during the copy
+# cannot break it and rows still in the -wal file are in it, then checks the copy. Exits 3 without
+# pdo_sqlite, 4 when the copy fails, 5 when the check fails; the reason goes to stderr.
+sqlite_copy() {
+    # shellcheck disable=SC2016 # PHP code, not shell.
+    "$PHP_BIN" -r '
+        if (!extension_loaded("pdo_sqlite")) {
+            exit(3);
+        }
+        $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 30];
+        try {
+            $source = new PDO("sqlite:" . $argv[1], null, null, $options);
+            $source->prepare("VACUUM INTO ?")->execute([$argv[2]]);
+            $source = null;
+        } catch (Exception $e) {
+            fwrite(STDERR, $e->getMessage() . "\n");
+            exit(4);
+        }
+        try {
+            $copy = new PDO("sqlite:" . $argv[2], null, null, $options);
+            $rows = $copy->query("PRAGMA integrity_check")->fetchAll(PDO::FETCH_COLUMN);
+            $copy = null;
+        } catch (Exception $e) {
+            $rows = [$e->getMessage()];
+        }
+        if ($rows !== ["ok"]) {
+            fwrite(STDERR, implode("; ", array_slice($rows, 0, 3)) . "\n");
+            exit(5);
+        }
+    ' "$1" "$2"
+}
+
+# Copies SQLite database $2 (SHARED path $1) to $3 for copy_from: sqlite_copy into COPY_TMP within
+# STEP_TIMEOUT, then renamed into place. The old -wal, -shm and -journal of $3 are removed, since
+# they belong to the old file. On any failure $3 is unchanged.
+copy_sqlite_path() {
+    local path="$1" from="$2" to="$3" err status=0 reason
+
+    err="$(run_tmp)/sqlite.err"
+    run_limited "$STEP_TIMEOUT" sqlite_copy "$from" "$COPY_TMP" 2> "$err" || status=$?
+    rm -f "$COPY_TMP-journal" "$COPY_TMP-wal" "$COPY_TMP-shm"
+    reason="$(sed -n '1p' "$err")"
+
+    if [ "$TIMED_OUT" -eq 1 ]; then
+        fail "copying $path with SQLite ran past STEP_TIMEOUT ($STEP_TIMEOUT s); the slot's $path is unchanged. Raise STEP_TIMEOUT for a big database"
+    fi
+    case "$status" in
+        0) ;;
+        3) fail "PHP ($PHP_BIN) has no pdo_sqlite, so $path cannot be copied safely; the slot's $path is unchanged. Enable pdo_sqlite or point PHP_BIN at a PHP that has it" ;;
+        4) fail "SQLite could not copy $path (${reason:-no reason given}); the slot's $path is unchanged. Check production's file with PRAGMA integrity_check" ;;
+        5) fail "the copy of $path failed PRAGMA integrity_check (${reason:-no reason given}); the slot's $path is unchanged. Check production's file the same way" ;;
+        *) fail "could not copy $path with SQLite through $PHP_BIN (exit $status${reason:+: $reason}); the slot's $path is unchanged" ;;
+    esac
+
+    [ ! -d "$to" ] || fail "the slot's $path is a folder, not a file; it is unchanged"
+    rm -f "$to-wal" "$to-shm" "$to-journal"
+    mv -f "$COPY_TMP" "$to" || fail "could not put $path in place; the slot's $path is unchanged"
+}
+
 # Copies SHARED paths from production's shared/ into the slot's shared/, never an env file. Asks
-# first on a terminal, unless --yes. Each path is copied to a temp name and renamed into place.
+# first on a terminal, unless --yes. Each path is copied to a temp name and renamed into place; a
+# SQLite database is copied with sqlite_copy, within STEP_TIMEOUT.
 copy_from() {
     local source="" yes=0 arg conf conf_label shared_text path wanted=() paths=() from to old size
 
@@ -5340,7 +5408,11 @@ copy_from() {
 
         if [ -e "$from" ]; then
             size="$(du -sh "$from" 2>/dev/null | cut -f1)"
-            printf '  %s  %s\n' "${size:-?}" "$path"
+            if is_sqlite_file "$from"; then
+                printf '  %s  %s (SQLite database, copied with SQLite)\n' "${size:-?}" "$path"
+            else
+                printf '  %s  %s\n' "${size:-?}" "$path"
+            fi
         else
             printf '  -  %s (missing in %s; the slot keeps its own)\n' "$path" "$source"
         fi
@@ -5382,6 +5454,15 @@ copy_from() {
         COPY_TMP="$to.copy-from.$$"
         old="$to.old.$$"
         rm -rf "$COPY_TMP" "$old"
+
+        if is_sqlite_file "$from"; then
+            copy_sqlite_path "$path" "$from" "$to"
+            COPY_TMP=""
+            copied+=("$path")
+            say "Copied $path with SQLite (integrity_check ok)"
+            continue
+        fi
+
         cp -a "$from" "$COPY_TMP" || fail "could not copy $path; the slot's $path is unchanged"
 
         # A folder cannot be renamed over another, so the old one moves aside first.

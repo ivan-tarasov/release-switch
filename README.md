@@ -330,8 +330,8 @@ Commands:
   check [--quiet]   A quick health check that changes nothing: the live release, its shared
                     links, the project's health() step, the site, the disk (size of the base
                     folder past DISK_LIMIT, or free space under MIN_FREE_MB), the newest
-                    backup when BACKUP_MAX_AGE is set (see [Backups](#backups)), and a lock held
-                    for 30 min or more, or with no owner for 60 s. Problems go to stderr
+                    backup when BACKUP_MAX_AGE is set (see [Backups](#backups)), and a lock
+                    held for 30 min or more, or with no owner for 60 s. Problems go to stderr
                     and it exits with 1, so `deploy <project> check --quiet` in cron mails
                     only problems. While a deploy or rollback runs, it skips the site and
                     health() (they may lag the switch for a moment) and says so
@@ -344,10 +344,10 @@ Commands:
                     names of the engine (only that file is fetched); each SHARED path is in
                     shared/; PHP_BIN and COMPOSER_BIN run; CHECK_URL answers (any HTTP status
                     counts, as the site may fail before its first release); BACKUP_DIR exists,
-                    when BACKUP_MAX_AGE is set; and one test
-                    alert, marked as a test (status `test`), goes to NOTIFY_URL or NOTIFY_CMD.
-                    It goes on after a problem and exits with 1 on any. It writes nothing but
-                    its temp folder: no base folder, lock or alert state. Also on a slot
+                    when BACKUP_MAX_AGE is set; and one test alert, marked as a test (status
+                    `test`), goes to NOTIFY_URL or NOTIFY_CMD. It goes on after a problem and
+                    exits with 1 on any. It writes nothing but its temp folder: no base
+                    folder, lock or alert state. Also on a slot
                     (`<project>@sN check --setup`), which sends no alert
   log [count]       The last deploys and rollbacks, with results, times and the commits each
                     deploy shipped (20 by default)

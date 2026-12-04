@@ -6099,13 +6099,14 @@ EOF
             cat <<EOF
   check [--quiet]            Check the live release, its shared links, its health() step, the
                              site, the disk (DISK_LIMIT, MIN_FREE_MB), the age of the newest
-                             backup (BACKUP_MAX_AGE) and the lock; changes nothing. Problems go to stderr; exits with 1 on any. --quiet hides
-                             the ok lines
+                             backup (BACKUP_MAX_AGE) and the lock; changes nothing. Problems
+                             go to stderr; exits with 1 on any. --quiet hides the ok lines
   check --all [--quiet]      The same for every project, production only
   check --setup [--quiet]    Check a setup before the first deploy, with no base folder or
                              release needed: the repo and branch, deploy.conf, the SHARED
-                             paths, PHP_BIN and COMPOSER_BIN, that CHECK_URL answers, BACKUP_DIR
-                             (with BACKUP_MAX_AGE), and one test alert. Exits with 1 on any problem; changes nothing
+                             paths, PHP_BIN and COMPOSER_BIN, that CHECK_URL answers, that
+                             BACKUP_DIR exists (with BACKUP_MAX_AGE), and one test alert.
+                             Exits with 1 on any problem; changes nothing
 EOF
             ;;
         log)

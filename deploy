@@ -16,7 +16,7 @@ PROJECTS_DIR="${PROJECTS_DIR:-$ENGINE_DIR/projects}"
 # Settings a project file may set. Env vars of the same name win.
 SETTINGS=(DEPLOY_BASE CHECK_URL REPO_URL DEPLOY_BRANCH KEEP_RELEASES CHECK_WAIT CHECK_VERSION RELEASE_WAIT
     PHP_BIN COMPOSER_BIN PHP_RELOAD_CMD OPCACHE_RESET_DIR DISPLAY_TZ NOTIFY_URL NOTIFY_CMD NOTIFY_ON STAGING_SERVERS STAGING_URL
-    STEP_TIMEOUT DISK_LIMIT MIN_FREE_MB MIGRATIONS_DIR)
+    STEP_TIMEOUT DISK_LIMIT MIN_FREE_MB MIGRATIONS_DIR BACKUP_DIR BACKUP_MAX_AGE)
 
 PROJECT=""
 
@@ -516,6 +516,8 @@ apply_defaults() {
     MIN_FREE_MB="${MIN_FREE_MB:-500}"
     # No colon: an empty value turns the migrations hint off.
     MIGRATIONS_DIR="${MIGRATIONS_DIR-database/migrations}"
+    BACKUP_DIR="${BACKUP_DIR:-shared/backups}"
+    BACKUP_MAX_AGE="${BACKUP_MAX_AGE:-}"
 
     case "$KEEP_RELEASES" in
         '' | *[!0-9]*) fail "KEEP_RELEASES must be a whole number, not '$KEEP_RELEASES'" ;;
@@ -544,6 +546,11 @@ apply_defaults() {
         //) ;;
         //* | */../*) fail "MIGRATIONS_DIR must stay inside the release: no leading / and no .., not '$MIGRATIONS_DIR'" ;;
     esac
+    case "/$BACKUP_DIR/" in
+        */../*) fail "BACKUP_DIR must not use .., not '$BACKUP_DIR'" ;;
+    esac
+    [ -z "$BACKUP_MAX_AGE" ] || [[ "$BACKUP_MAX_AGE" =~ ^0*[1-9][0-9]*$ ]] \
+        || fail "BACKUP_MAX_AGE must be a whole number of hours, 1 or more, not '$BACKUP_MAX_AGE'"
     case "$CHECK_VERSION" in
         0 | 1) ;;
         *) fail "CHECK_VERSION must be 1 (wait for the new version) or 0 (only wait for a 200), not '$CHECK_VERSION'" ;;
@@ -581,6 +588,7 @@ apply_defaults() {
     STAGING_SERVERS=$((10#$STAGING_SERVERS))
     STEP_TIMEOUT=$((10#$STEP_TIMEOUT))
     MIN_FREE_MB=$((10#$MIN_FREE_MB))
+    [ -z "$BACKUP_MAX_AGE" ] || BACKUP_MAX_AGE=$((10#$BACKUP_MAX_AGE))
     [ "$KEEP_RELEASES" -ge 2 ] \
         || fail "KEEP_RELEASES must be 2 or more: the live release and one to roll back to"
 
@@ -2125,6 +2133,35 @@ disk_usage() {
     fi
 }
 
+# BACKUP_DIR as a full path: a relative one is under the base folder.
+backup_dir() {
+    case "$BACKUP_DIR" in
+        /*) printf '%s\n' "${BACKUP_DIR%/}" ;;
+        *) printf '%s\n' "$DEPLOY_BASE/${BACKUP_DIR%/}" ;;
+    esac
+}
+
+# Sets BACKUP_COUNT, and BACKUP_NEWEST, BACKUP_TIME (Unix time) and BACKUP_BYTES of the newest
+# file, from the top level of folder $1. One listing and one stat: no walk, no file read. Dot
+# files and folders do not count. Fails when the folder or the newest file cannot be read.
+backup_facts() {
+    local names
+    BACKUP_COUNT=0
+    BACKUP_NEWEST=""
+    BACKUP_TIME=""
+    BACKUP_BYTES=""
+
+    # shellcheck disable=SC2012 # find cannot sort by time on both BSD and GNU; ls -t can.
+    names="$(ls -tp "$1" 2>/dev/null | sed '/\/$/d')" || return 1
+    [ -n "$names" ] || return 0
+    BACKUP_COUNT="$(printf '%s\n' "$names" | wc -l | tr -d ' ')"
+    BACKUP_NEWEST="${names%%$'\n'*}"
+    # GNU stat first: BSD stat has no -c, and GNU stat -f means the file system.
+    read -r BACKUP_TIME BACKUP_BYTES <<< "$(stat -c '%Y %s' "$1/$BACKUP_NEWEST" 2>/dev/null \
+        || stat -f '%m %z' "$1/$BACKUP_NEWEST" 2>/dev/null)" || true
+    [[ "$BACKUP_TIME" =~ ^[0-9]+$ ]] && [[ "$BACKUP_BYTES" =~ ^[0-9]+$ ]]
+}
+
 # Fails when the file system has less than MIN_FREE_MB free, before $1 writes anything.
 require_free_space() {
     local free
@@ -2889,6 +2926,7 @@ status() {
 
     disk_usage
     printf 'Disk:      %s%s\n' "$DISK_TEXT" "${DISK_PROBLEM:+ (${DISK_PROBLEM})}"
+    show_backups
 
     if [ -z "$CHECK_URL" ]; then
         printf 'Site:      not checked (no CHECK_URL)\n'
@@ -2905,6 +2943,23 @@ status() {
         printf ' (down for maintenance)\n'
     else
         printf ' (NOT the live release)\n'
+    fi
+}
+
+# The Backups line of status, when BACKUP_DIR exists or BACKUP_MAX_AGE is set.
+show_backups() {
+    local dir
+    dir="$(backup_dir)"
+
+    if [ ! -d "$dir" ]; then
+        [ -z "$BACKUP_MAX_AGE" ] || [ -n "$DEPLOY_SLOT" ] || printf 'Backups:   none, no folder %s\n' "$dir"
+    elif ! backup_facts "$dir"; then
+        printf 'Backups:   %s cannot be read\n' "$dir"
+    elif [ "$BACKUP_COUNT" -eq 0 ]; then
+        printf 'Backups:   none in %s\n' "$dir"
+    else
+        printf 'Backups:   newest %s (%s), %s kept\n' "$(menu_ago "$BACKUP_TIME")" \
+            "$(human_kb $(((BACKUP_BYTES + 1023) / 1024)))" "$BACKUP_COUNT"
     fi
 }
 
@@ -4766,6 +4821,27 @@ check_slot_owners() {
     check_bad "slots: shared with ${clash// /, } in $parent; give each project a parent folder of its own"
 }
 
+# Fails when the newest file in BACKUP_DIR is older than BACKUP_MAX_AGE hours or empty, or when
+# there is none.
+check_backups() {
+    local dir
+    dir="$(backup_dir)"
+
+    if [ ! -d "$dir" ]; then
+        check_bad "backups: no folder $dir (BACKUP_DIR)"
+    elif ! backup_facts "$dir"; then
+        check_bad "backups: $dir cannot be read"
+    elif [ "$BACKUP_COUNT" -eq 0 ]; then
+        check_bad "backups: none in $dir"
+    elif [ $(($(date +%s) - BACKUP_TIME)) -gt $((BACKUP_MAX_AGE * 3600)) ]; then
+        check_bad "backups: newest $(menu_ago "$BACKUP_TIME"), over BACKUP_MAX_AGE ($BACKUP_MAX_AGE h)"
+    elif [ "$BACKUP_BYTES" -eq 0 ]; then
+        check_bad "backups: newest $BACKUP_NEWEST is empty (0 bytes)"
+    else
+        check_ok "backups: newest $(menu_ago "$BACKUP_TIME"), $BACKUP_COUNT kept"
+    fi
+}
+
 # A health check. Changes nothing, apart from remembering the last alert. Exits with 1 if
 # anything is wrong.
 check() {
@@ -4842,6 +4918,8 @@ check() {
     else
         check_ok "disk: $DISK_TEXT"
     fi
+
+    [ -z "$BACKUP_MAX_AGE" ] || [ -n "$DEPLOY_SLOT" ] || check_backups
 
     [ "$STAGING_SERVERS" -eq 0 ] || [ -n "$DEPLOY_SLOT" ] || [ -z "$PROJECT" ] || check_slot_owners
 
@@ -5006,6 +5084,16 @@ check_setup() {
         else
             check_bad "site: $CHECK_URL does not answer"
         fi
+    fi
+
+    if [ -z "$BACKUP_MAX_AGE" ]; then
+        :
+    elif [ -n "$DEPLOY_SLOT" ]; then
+        check_ok "backups: not checked, staging slots skip them"
+    elif [ -d "$(backup_dir)" ]; then
+        check_ok "backups: $(backup_dir) exists"
+    else
+        check_bad "backups: no folder $(backup_dir) yet; make it, or set BACKUP_DIR to where backups go"
     fi
 
     names="${NOTIFY_URL:+NOTIFY_URL}"
@@ -6010,14 +6098,14 @@ EOF
         check)
             cat <<EOF
   check [--quiet]            Check the live release, its shared links, its health() step, the
-                             site, the disk (DISK_LIMIT, MIN_FREE_MB) and the lock; changes
-                             nothing. Problems go to stderr; exits with 1 on any. --quiet hides
+                             site, the disk (DISK_LIMIT, MIN_FREE_MB), the age of the newest
+                             backup (BACKUP_MAX_AGE) and the lock; changes nothing. Problems go to stderr; exits with 1 on any. --quiet hides
                              the ok lines
   check --all [--quiet]      The same for every project, production only
   check --setup [--quiet]    Check a setup before the first deploy, with no base folder or
                              release needed: the repo and branch, deploy.conf, the SHARED
-                             paths, PHP_BIN and COMPOSER_BIN, that CHECK_URL answers, and one
-                             test alert. Exits with 1 on any problem; changes nothing
+                             paths, PHP_BIN and COMPOSER_BIN, that CHECK_URL answers, BACKUP_DIR
+                             (with BACKUP_MAX_AGE), and one test alert. Exits with 1 on any problem; changes nothing
 EOF
             ;;
         log)
@@ -6466,6 +6554,8 @@ Settings${PROJECT:+ for $PROJECT} (value now in effect):
   DISK_LIMIT      Max size of the base folder for check, like 2G or 500M (${DISK_LIMIT:-no limit})
   MIN_FREE_MB     Free MB check wants and deploy needs, 0 for off ($MIN_FREE_MB)
   MIGRATIONS_DIR  Folder a rollback compares to warn about missing migrations (${MIGRATIONS_DIR:-off})
+  BACKUP_DIR      Folder the site writes its backups to, under DEPLOY_BASE unless absolute ($BACKUP_DIR)
+  BACKUP_MAX_AGE  Hours the newest backup may be old before check fails (${BACKUP_MAX_AGE:-off})
   DISPLAY_TZ      Time zone for status times (${DISPLAY_TZ:-UTC})
   NOTIFY_URL      Webhook for alerts, gets JSON with "text" ($([ -n "$NOTIFY_URL" ] && printf set || printf 'not set'))
   NOTIFY_CMD      Command for alerts, text in \$NOTIFY_TEXT ($([ -n "$NOTIFY_CMD" ] && printf set || printf 'not set'))

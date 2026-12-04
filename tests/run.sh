@@ -221,6 +221,10 @@ DISPLAY_TZ=Mars/Base|DISPLAY_TZ must be a time zone like America/Toronto or UTC,
 CHECK_URL=example.com/|CHECK_URL must start with http:// or https://, not 'example.com/'
 KEEP_RELEASE=3|KEEP_RELEASE in $WORK/projects/typo.env is not a setting; did you mean KEEP_RELEASES?
 CHECK_ULR="http://127.0.0.1/"|CHECK_ULR in $WORK/projects/typo.env is not a setting; did you mean CHECK_URL?
+BACKUP_MAX_AGE=1d|BACKUP_MAX_AGE must be a whole number of hours, 1 or more, not '1d'
+BACKUP_MAX_AGE=0|BACKUP_MAX_AGE must be a whole number of hours, 1 or more, not '0'
+BACKUP_DIR=../backups|BACKUP_DIR must not use .., not '../backups'
+BACKUP_MAXAGE=24|BACKUP_MAXAGE in $WORK/projects/typo.env is not a setting; did you mean BACKUP_MAX_AGE?
 EOF
 grep -q "^Try: .*use a lower-case letter, like my_host" "$WORK/typo.err" || fail "no hint on how to keep a helper name"
 # A helper name with a lower-case letter, and env vars the shell already had, are fine.
@@ -2350,6 +2354,56 @@ first_slot="$(slot_live)"
 grep -q $'\tdeploy@s1\t'"$first_slot"$'\tok\t' "$SLOT/deploy.log" || fail "deploy.log does not name the slot"
 [ "$(deploy path fixture@s1)" = "$SLOT/releases/$first_slot" ] || fail "path does not print the slot's release"
 check "fixture@s1 runs feature/x from $SLOT at s1.localhost; steps see the slot and its host"
+
+step "Backups: check, status and check --setup see the newest file in BACKUP_DIR"
+backups="$BASE/shared/backups"
+deploy fixture check > "$WORK/backup.log" || fail "check failed before the backup tests: $(cat "$WORK/backup.log")"
+! grep -q 'backups' "$WORK/backup.log" || fail "check looked at backups with no BACKUP_MAX_AGE"
+deploy fixture status > "$WORK/backup.log"
+! grep -q '^Backups:' "$WORK/backup.log" || fail "status shows backups with no BACKUP_DIR folder"
+# Each problem fails check and sends its own alert.
+backup_fails() {
+    rm -f "$BASE/.check-failed"
+    : > "$ALERTS"
+    if BACKUP_MAX_AGE=24 NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null 2> "$WORK/backup.log"; then
+        fail "check passed with $1"
+    fi
+    grep -qE "^FAIL  fixture: backups: $2$" "$WORK/backup.log" || fail "no FAIL line for $1: $(cat "$WORK/backup.log")"
+    grep -qE "^check\|fixture: check failed: backups: $2$" "$ALERTS" || fail "no alert for $1: $(cat "$ALERTS")"
+}
+backup_fails "no backup folder" "no folder $backups \(BACKUP_DIR\)"
+BACKUP_MAX_AGE=24 deploy fixture status > "$WORK/backup.log"
+grep -qxF "Backups:   none, no folder $backups" "$WORK/backup.log" || fail "status does not show the missing backup folder"
+check_setup_line() {
+    BACKUP_MAX_AGE=24 deploy "$1" check --setup > "$WORK/backup.log" 2>&1 || true
+    grep -qxF "$2" "$WORK/backup.log" || fail "check --setup of $1 has no line: $2: $(cat "$WORK/backup.log")"
+}
+check_setup_line fixture "FAIL  fixture: backups: no folder $backups yet; make it, or set BACKUP_DIR to where backups go"
+# Folders and dot files are not backups.
+mkdir -p "$backups/old"
+touch "$backups/.keep"
+backup_fails "only a folder and a dot file" "none in $backups"
+check_setup_line fixture "ok    fixture: backups: $backups exists"
+check_setup_line fixture@s1 "ok    fixture@s1: backups: not checked, staging slots skip them"
+printf 'dump\n' > "$backups/nightly-1.sql"
+touch -t 202001010000 "$backups/nightly-1.sql"
+backup_fails "a stale backup" "newest [0-9]+ days ago, over BACKUP_MAX_AGE \(24 h\)"
+printf 'dump\n' > "$backups/nightly-2.sql"
+: > "$ALERTS"
+BACKUP_MAX_AGE=24 NOTIFY_CMD="$alert_cmd" deploy fixture check > "$WORK/backup.log" \
+    || fail "check failed with a fresh backup: $(cat "$WORK/backup.log")"
+grep -qxF "ok    fixture: backups: newest just now, 2 kept" "$WORK/backup.log" || fail "check does not show the fresh backup"
+grep -q "^check|fixture: check ok again$" "$ALERTS" || fail "no alert when the backups are ok again"
+BACKUP_MAX_AGE=24 BACKUP_DIR="$backups/" deploy fixture check > /dev/null || fail "an absolute BACKUP_DIR failed"
+deploy fixture status > "$WORK/backup.log"
+grep -qxF "Backups:   newest just now (1K), 2 kept" "$WORK/backup.log" || fail "status does not show the newest backup"
+: > "$backups/nightly-3.sql"
+backup_fails "an empty newest backup" "newest nightly-3.sql is empty \(0 bytes\)"
+# A slot has no backups of its own to check.
+BACKUP_MAX_AGE=24 deploy fixture@s1 check > "$WORK/backup.log" 2>&1 || fail "a slot's check failed: $(cat "$WORK/backup.log")"
+! grep -q 'backups' "$WORK/backup.log" || fail "a slot's check looked at backups"
+rm -rf "$backups" "$BASE/.check-failed"
+check "check fails and alerts on a missing, empty, stale or 0-byte backup and passes a fresh one; slots skip it; status and check --setup show it"
 
 step "A plain slot deploy follows the stored branch"
 printf 'feature two\n' > "$WORK/feature/VERSION"

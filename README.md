@@ -728,7 +728,7 @@ Set in `projects/<project>.env` (plain `KEY=value` lines, read by bash) or as en
 | `CHECK_URL` | (required) | A page that must answer 200 with the new version after the switch |
 | `REPO_URL` | origin of `current` | Repo to clone |
 | `DEPLOY_BRANCH` | `develop` | Branch to deploy |
-| `KEEP_RELEASES` | `5` | Releases to keep. At least `2`: the live release and one to roll back to |
+| `KEEP_RELEASES` | `5` | Releases to keep. At least `2`: the live release and one to roll back to. Each kept release is a full copy with its own `vendor/`, so on shared hosting, where disk and file count (inodes) are capped, `3` is enough for a small site |
 | `CHECK_WAIT` | `150` | Seconds to wait for `CHECK_URL`. PHP's realpath cache can keep serving the old release for up to 120 s |
 | `RELEASE_WAIT` | `90` | Seconds to wait for the release tag of a commit under 5 minutes old. `0` to never wait |
 | `CHECK_VERSION` | `1` | `0` to only wait for a 200, for a project that cannot send `X-App-Version` yet |
@@ -737,7 +737,7 @@ Set in `projects/<project>.env` (plain `KEY=value` lines, read by bash) or as en
 | `PHP_RELOAD_CMD` | none | Run after each switch to reset OPcache, e.g. `touch ~/.lsphp_restart.txt` (see [OPcache](#opcache)). Stopped after 60 s with a warning |
 | `OPCACHE_RESET_DIR` | none | Web root inside a release, like `public`. Turns on the OPcache reset through the web after each switch (see [OPcache](#opcache)) |
 | `STEP_TIMEOUT` | `600` | Seconds a `deploy.conf` step (including `health()`, `down()`, `up()` and `cache()`) may run. A step that runs longer is stopped with all it started, and fails like any failed step. `0` for no limit |
-| `DISK_LIMIT` | none | Largest size of the base folder, like `2G`, `500M`, `1.5G` or plain bytes. `check` fails when the folder is bigger; a deploy only warns, as prune may bring it back down. On shared hosting the account quota can differ from `df`, so set it yourself |
+| `DISK_LIMIT` | none | Largest size of the base folder, like `2G`, `500M`, `1.5G` or plain bytes. `check` fails when the folder is bigger; a deploy only warns, as prune may bring it back down. On shared hosting the account quota can differ from `df`, so set it yourself. It has a cost: with it set, every `check` and `status` runs `du` over the whole base folder; without it they only read free space from `df` |
 | `MIN_FREE_MB` | `500` | Free space in MB the disk of the base folder must have. `check` fails under it, and `deploy` and `copy-from` stop before they write anything. `0` to turn it off |
 | `MIGRATIONS_DIR` | `database/migrations` | Migrations folder inside a release. Before a rollback switches, it warns when the target lacks files the live release has there, as data is not reverted. A hint only: it never stops the rollback. Empty to turn it off |
 | `DISPLAY_TZ` | UTC | Time zone for deploy times in `status` and `log`, e.g. `America/Toronto`. `status` says "today at" and "yesterday at" for recent deploys. Release names stay in UTC |
@@ -833,8 +833,14 @@ and `NOTIFY_DURATION` (seconds), plus the `DEPLOY_*` variables in [deploy.conf](
 For alerts on a down site, run `check` from cron. The alerts do the telling, so cron mail is off:
 
 ```cron
-*/5 * * * * $HOME/release-switch/deploy check --all > /dev/null 2>&1
+23,53 * * * * $HOME/release-switch/deploy check --all > /dev/null 2>&1
 ```
+
+Every 30 minutes is enough for most sites. Off-round minutes like `23,53` keep it away from the
+crowd of jobs that start at `:00` and `:30` on a shared server. Without `DISK_LIMIT`, `check` reads
+free space from `df` only, which is cheap. With `DISK_LIMIT`, each `check` runs `du` over the whole
+base folder (every kept release, `vendor/`, `shared/` and the slots), which reads every file's
+details and adds disk I/O on each run; on shared hosting that counts against the whole account.
 
 ## Staging
 

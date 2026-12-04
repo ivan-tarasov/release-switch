@@ -2093,21 +2093,25 @@ disk_free_kb() {
 }
 
 # Sets DISK_TEXT ("2.1G used of 3.0G, 10.4G free") and DISK_PROBLEM (empty when fine).
+# Without DISK_LIMIT it skips the du walk over the base folder and shows only "10.4G free".
 disk_usage() {
-    local used free limit
+    local used=0 free limit
 
-    # du may complain about files it cannot read; the size it prints is still close.
-    used="$(du -sk "$DEPLOY_BASE" 2>/dev/null | awk '{ print $1 }')" || true
     free="$(disk_free_kb)" || true
     limit="$(disk_limit_kb)"
-    used="${used:-0}"
-    DISK_TEXT="$(human_kb "$used") used"
-    [ -z "$limit" ] || DISK_TEXT="$DISK_TEXT of $(human_kb "$limit")"
+    DISK_TEXT=""
+
+    if [ -n "$limit" ]; then
+        # du may complain about files it cannot read; the size it prints is still close.
+        used="$(du -sk "$DEPLOY_BASE" 2>/dev/null | awk '{ print $1 }')" || true
+        used="${used:-0}"
+        DISK_TEXT="$(human_kb "$used") used of $(human_kb "$limit"), "
+    fi
 
     if [ -n "$free" ]; then
-        DISK_TEXT="$DISK_TEXT, $(human_kb "$free") free"
+        DISK_TEXT="$DISK_TEXT$(human_kb "$free") free"
     else
-        DISK_TEXT="$DISK_TEXT, free space unknown"
+        DISK_TEXT="${DISK_TEXT}free space unknown"
     fi
 
     DISK_PROBLEM=""

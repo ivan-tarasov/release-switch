@@ -1419,12 +1419,31 @@ if DISK_LIMIT=2GB deploy fixture check > /dev/null 2> "$WORK/disk.log"; then
 fi
 grep -q "DISK_LIMIT must be a size like 2G, 500M or 1.5G, or plain bytes, not '2GB'" "$WORK/disk.log" \
     || fail "no message for DISK_LIMIT=2GB"
-deploy fixture status > "$WORK/disk.log"
-grep -qE "^Disk: +[0-9.]+[KMGT] used, [0-9.]+[KMGT] free$" "$WORK/disk.log" || fail "status does not show the Disk line"
-if MIN_FREE_MB="$((free_mb + 1000000))" deploy fixture check > /dev/null 2> "$WORK/disk.log"; then
+# A du on PATH that logs each call, to see which commands walk the base folder.
+mkdir -p "$WORK/dulog"
+cat > "$WORK/dulog/du" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$WORK/dulog/calls"
+exec $(command -v du) "\$@"
+EOF
+chmod +x "$WORK/dulog/du"
+rm -f "$WORK/dulog/calls"
+PATH="$WORK/dulog:$PATH" deploy fixture status > "$WORK/disk.log"
+grep -qE "^Disk: +[0-9.]+[KMGT] free$" "$WORK/disk.log" || fail "status does not show free space without DISK_LIMIT"
+PATH="$WORK/dulog:$PATH" deploy fixture check > "$WORK/disk.log" || fail "check failed with no DISK_LIMIT"
+grep -qE "^ok    fixture: disk: [0-9.]+[KMGT] free$" "$WORK/disk.log" || fail "check does not show free space without DISK_LIMIT"
+PATH="$WORK/dulog:$PATH" deploy check --all > /dev/null 2>&1 || true
+[ ! -e "$WORK/dulog/calls" ] || { cat "$WORK/dulog/calls"; fail "status or check walked the base folder with du without DISK_LIMIT"; }
+PATH="$WORK/dulog:$PATH" DISK_LIMIT="$((used_kb * 10 + 1024))K" deploy fixture status > "$WORK/disk.log"
+grep -qE "^Disk: +[0-9.]+[KMGT] used of [0-9.]+[KMGT], [0-9.]+[KMGT] free$" "$WORK/disk.log" \
+    || fail "status does not show used space with DISK_LIMIT"
+[ -s "$WORK/dulog/calls" ] || fail "the du test proves nothing: status with DISK_LIMIT did not call the du on PATH"
+rm -f "$WORK/dulog/calls"
+if PATH="$WORK/dulog:$PATH" MIN_FREE_MB="$((free_mb + 1000000))" deploy fixture check > /dev/null 2> "$WORK/disk.log"; then
     fail "check passed under a huge MIN_FREE_MB"
 fi
-grep -q "^FAIL  fixture: disk: .*; under MIN_FREE_MB ($((free_mb + 1000000))M free)$" "$WORK/disk.log" \
+[ ! -e "$WORK/dulog/calls" ] || fail "check under MIN_FREE_MB walked the base folder with du without DISK_LIMIT"
+grep -qE "^FAIL  fixture: disk: [0-9.]+[KMGT] free; under MIN_FREE_MB \($((free_mb + 1000000))M free\)$" "$WORK/disk.log" \
     || fail "check does not report free space under MIN_FREE_MB"
 before="$(live_release)"
 count="$(release_count)"
@@ -1442,7 +1461,7 @@ grep -q "Cloning" "$WORK/disk.out" && fail "a deploy with too little free space 
 [ ! -d "$BASE/.deploy.lock" ] || fail "a deploy with too little free space left the lock behind"
 DISK_LIMIT=1K deploy fixture --force > /dev/null 2> "$WORK/disk.log" || fail "a deploy over DISK_LIMIT failed"
 grep -q "over DISK_LIMIT (1K)" "$WORK/disk.log" || fail "a deploy over DISK_LIMIT did not warn"
-check "check passes under DISK_LIMIT and fails over it with an alert; status shows the disk; too little free space stops check and deploy"
+check "check passes under DISK_LIMIT and fails over it with an alert; status shows the disk; without DISK_LIMIT no du walk; too little free space stops check and deploy"
 
 step "A release that cannot be removed only warns; the deploy is ok"
 oldest="$(find "$BASE/releases" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*' -exec basename {} \; | sort | head -n1)"

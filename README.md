@@ -329,7 +329,8 @@ Commands:
                     mark, lock, log line or alert. Errors are the same as for a real rollback
   check [--quiet]   A quick health check that changes nothing: the live release, its shared
                     links, the project's health() step, the site, the disk (size of the base
-                    folder past DISK_LIMIT, or free space under MIN_FREE_MB), and a lock held
+                    folder past DISK_LIMIT, or free space under MIN_FREE_MB), the newest
+                    backup when BACKUP_MAX_AGE is set (see [Backups](#backups)), and a lock held
                     for 30 min or more, or with no owner for 60 s. Problems go to stderr
                     and it exits with 1, so `deploy <project> check --quiet` in cron mails
                     only problems. While a deploy or rollback runs, it skips the site and
@@ -342,7 +343,8 @@ Commands:
                     ls-remote`, no clone); deploy.conf on that branch has a build() step and no
                     names of the engine (only that file is fetched); each SHARED path is in
                     shared/; PHP_BIN and COMPOSER_BIN run; CHECK_URL answers (any HTTP status
-                    counts, as the site may fail before its first release); and one test
+                    counts, as the site may fail before its first release); BACKUP_DIR exists,
+                    when BACKUP_MAX_AGE is set; and one test
                     alert, marked as a test (status `test`), goes to NOTIFY_URL or NOTIFY_CMD.
                     It goes on after a problem and exits with 1 on any. It writes nothing but
                     its temp folder: no base folder, lock or alert state. Also on a slot
@@ -739,6 +741,8 @@ Set in `projects/<project>.env` (plain `KEY=value` lines, read by bash) or as en
 | `STEP_TIMEOUT` | `600` | Seconds a `deploy.conf` step (including `health()`, `down()`, `up()` and `cache()`) may run. A step that runs longer is stopped with all it started, and fails like any failed step. `0` for no limit |
 | `DISK_LIMIT` | none | Largest size of the base folder, like `2G`, `500M`, `1.5G` or plain bytes. `check` fails when the folder is bigger; a deploy only warns, as prune may bring it back down. On shared hosting the account quota can differ from `df`, so set it yourself. It has a cost: with it set, every `check` and `status` runs `du` over the whole base folder; without it they only read free space from `df` |
 | `MIN_FREE_MB` | `500` | Free space in MB the disk of the base folder must have. `check` fails under it, and `deploy` and `copy-from` stop before they write anything. `0` to turn it off |
+| `BACKUP_DIR` | `shared/backups` | Folder the site writes its backups to. A relative path is under the base folder. `status` shows its newest file, when the folder exists (see [Backups](#backups)) |
+| `BACKUP_MAX_AGE` | none | Hours the newest file in `BACKUP_DIR` may be old. With it set, `check` fails when that file is older, or empty, or when there is none. Off when empty |
 | `MIGRATIONS_DIR` | `database/migrations` | Migrations folder inside a release. Before a rollback switches, it warns when the target lacks files the live release has there, as data is not reverted. A hint only: it never stops the rollback. Empty to turn it off |
 | `DISPLAY_TZ` | UTC | Time zone for deploy times in `status` and `log`, e.g. `America/Toronto`. `status` says "today at" and "yesterday at" for recent deploys. Release names stay in UTC |
 | `NOTIFY_URL` | none | Webhook for alerts. Gets a POST with JSON (see [Alerts](#alerts)) |
@@ -1159,6 +1163,24 @@ So a page cache (like LiteSpeed LSCache) does not answer with the old version, e
 `Pragma: no-cache`. A CDN that ignores query strings needs a rule to bypass its cache when `rs` is set.
 Each check request stops after `CHECK_WAIT / 3` seconds (at least 1, at most 10), so one stuck
 request still leaves time to retry.
+
+### Backups
+
+The engine does not plan backups: the site keeps its own schedule (a nightly cron job, the
+`backup()` step above) and its own off-site copies. The engine can tell when they stop. Set
+`BACKUP_MAX_AGE` to the hours between two backups, plus some spare (`26` for a nightly one), and
+`check` fails, with an alert, when the newest file in `BACKUP_DIR` is older, or empty (0 bytes),
+or when the folder is missing or has no files:
+
+```
+ok    example: backups: newest 3 h ago, 7 kept
+FAIL  example: backups: newest 2 days ago, over BACKUP_MAX_AGE (26 h)
+```
+
+`status` shows the newest file, its size and the count whenever the folder exists:
+`Backups:   newest 3 h ago (14.2M), 7 kept`. Both look only at the top level of `BACKUP_DIR`: one
+listing and the time and size of the newest file, so a `check` from cron stays cheap on disk.
+Folders and dot files there do not count. Staging slots skip the check.
 
 ### Output
 

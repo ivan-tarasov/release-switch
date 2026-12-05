@@ -36,6 +36,7 @@ RUN_TMP=""
 
 # The temp copy copy-from is writing, so on_exit removes it when the run stops.
 COPY_TMP=""
+COPY_OLD=""
 
 # The one-time OPcache reset file while it is in the web root, so on_exit deletes it.
 OPCACHE_FILE=""
@@ -893,6 +894,15 @@ on_exit() {
 
         if [ "$status" -ne 0 ]; then
             warn "failed before the switch; ${PREVIOUS_RELEASE:-the old release} is still live"
+        fi
+    fi
+
+    # A copy-from stopped in its swap: the slot's old folder goes back, unless the new one is in.
+    if [ -n "$COPY_OLD" ] && { [ -e "$COPY_OLD" ] || [ -L "$COPY_OLD" ]; }; then
+        if [ -e "${COPY_OLD%.old.*}" ] || [ -L "${COPY_OLD%.old.*}" ]; then
+            rm -rf "$COPY_OLD"
+        else
+            mv "$COPY_OLD" "${COPY_OLD%.old.*}"
         fi
     fi
 
@@ -5455,12 +5465,45 @@ is_env_path() {
     return 1
 }
 
+# Prints the env files (the names of is_env_path) inside folder $1.
+env_files_in() {
+    find "$1" \( -name .env -o -name '*.env' -o -name '.env.*' \) ! -type d
+}
+
+# Prints where link $1 ends, through up to 40 links; $1 itself when it is not a link.
+link_end() {
+    local path="$1" target hops=0
+
+    while [ -L "$path" ] && [ "$hops" -lt 40 ]; do
+        target="$(readlink "$path")"
+        case "$target" in
+            /*) path="$target" ;;
+            *) path="$(dirname "$path")/$target" ;;
+        esac
+        hops=$((hops + 1))
+    done
+
+    printf '%s' "$path"
+}
+
 # True when $1 is a file (not a link) that starts with the SQLite header: "SQLite format 3" and a
 # NUL. Reads only those 16 bytes.
 is_sqlite_file() {
     [ -f "$1" ] || return 1
     [ ! -L "$1" ] || return 1
     [ "$(dd if="$1" bs=16 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 53514c69746520666f726d6174203300 ]
+}
+
+# Prints the SQLite databases inside folder $1. Reads the first 15 bytes of each file in the shell,
+# so a folder of many files starts no program per file.
+sqlite_files_in() {
+    local file start
+
+    while IFS= read -r file; do
+        start=""
+        { IFS= read -r -n 15 start < "$file" || true; } 2> /dev/null
+        [ "$start" != "SQLite format 3" ] || ! is_sqlite_file "$file" || printf '%s\n' "$file"
+    done < <(find "$1" -type f)
 }
 
 # Copies SQLite database $1 to $2 with SQLite itself, so a write during the copy cannot break it and
@@ -5546,16 +5589,17 @@ sqlite_copy() {
     ' "$@"
 }
 
-# Copies SQLite database $2 (SHARED path $1) to $3 for copy_from: sqlite_copy into COPY_TMP within
-# STEP_TIMEOUT, then renamed into place. The old -wal, -shm and -journal of $3 are removed, since
-# they belong to the old file. On any failure $3 is unchanged.
+# Copies SQLite database $2 (SHARED path $1, or a file inside one) to $3 for copy_from: sqlite_copy
+# into temp file $4 (COPY_TMP without it) within STEP_TIMEOUT, then renamed into place. The old
+# -wal, -shm and -journal of $3 are removed, since they belong to the old file. On any failure $3
+# is unchanged.
 copy_sqlite_path() {
-    local path="$1" from="$2" to="$3" out err status=0 reason method
+    local path="$1" from="$2" to="$3" tmp="${4:-$COPY_TMP}" out err status=0 reason method
 
     out="$(run_tmp)/sqlite.out"
     err="$(run_tmp)/sqlite.err"
-    run_limited "$STEP_TIMEOUT" sqlite_copy "$from" "$COPY_TMP" > "$out" 2> "$err" || status=$?
-    rm -f "$COPY_TMP-journal" "$COPY_TMP-wal" "$COPY_TMP-shm"
+    run_limited "$STEP_TIMEOUT" sqlite_copy "$from" "$tmp" > "$out" 2> "$err" || status=$?
+    rm -f "$tmp-journal" "$tmp-wal" "$tmp-shm"
     reason="$(sed -n '1p' "$err")"
 
     if [ "$TIMED_OUT" -eq 1 ]; then
@@ -5571,16 +5615,71 @@ copy_sqlite_path() {
 
     [ ! -d "$to" ] || fail "the slot's $path is a folder, not a file; it is unchanged"
     rm -f "$to-wal" "$to-shm" "$to-journal"
-    mv -f "$COPY_TMP" "$to" || fail "could not put $path in place; the slot's $path is unchanged"
+    mv -f "$tmp" "$to" || fail "could not put $path in place; the slot's $path is unchanged"
     method="$(sed -n '1p' "$out")"
     say "Copied $path with SQLite (${method:-?}, integrity_check ok)"
 }
 
+# Makes COPY_TMP, the copy of production's folder $2 (SHARED path $1), safe for the slot, whose own
+# folder is $3. Stops on a link to production's files. Takes the env files out and puts the slot's
+# own back in. Copies each SQLite database again with SQLite. On any failure $3 is unchanged.
+copy_from_folder() {
+    local path="$1" from="$2" to="$3" file rel dir target real files skipped=()
+
+    while IFS= read -r file; do
+        target="$(readlink "$file")"
+        [[ "$target" == /* ]] || continue
+        real="$(cd "$target" 2> /dev/null && pwd -P)" \
+            || real="$(cd "$(dirname "$target")" 2> /dev/null && pwd -P)" || real="$target"
+
+        case "$real/" in
+            "$PROD_BASE"/*)
+                fail "$path/${file#"$COPY_TMP"/} is a link to production's files ($target); the slot's $path is unchanged" \
+                    "make the link relative, or put a copy in its place"
+                ;;
+        esac
+    done < <(find "$COPY_TMP" -type l)
+
+    while IFS= read -r file; do
+        rm -f "$file"
+        skipped+=("$path/${file#"$COPY_TMP"/}")
+    done < <(env_files_in "$COPY_TMP")
+
+    if [ -d "$to" ] && [ ! -L "$to" ]; then
+        real="$(cd "$COPY_TMP" && pwd -P)"
+
+        while IFS= read -r file; do
+            rel="${file#"$to"/}"
+            dir="$(dirname "/$rel")"
+            dir="${dir%/}"
+
+            # Only into a real folder of the copy: a link could lead out of the slot.
+            if [ "$(cd "$COPY_TMP$dir" 2> /dev/null && pwd -P)" != "$real$dir" ]; then
+                warn "the slot's $path/$rel is not kept: ${PROJECT%@*} has no folder $path$dir"
+                continue
+            fi
+
+            cp -a "$file" "$COPY_TMP/$rel" || fail "could not keep the slot's $path/$rel; the slot's $path is unchanged"
+        done < <(env_files_in "$to")
+    fi
+
+    files="$(sqlite_files_in "$COPY_TMP")"
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        rel="${file#"$COPY_TMP"/}"
+        copy_sqlite_path "$path/$rel" "$from/$rel" "$file" "$file.copy-from.$$"
+    done <<< "$files"
+
+    [ ${#skipped[@]} -eq 0 ] || say "Not copied from $path, as env files: $(join_notes "${skipped[@]}")"
+}
+
 # Copies SHARED paths from production's shared/ into the slot's shared/, never an env file. Asks
 # first on a terminal, unless --yes. Each path is copied to a temp name and renamed into place; a
-# SQLite database is copied with sqlite_copy, within STEP_TIMEOUT.
+# SQLite database is copied with sqlite_copy, within STEP_TIMEOUT. A path that is a link in
+# production is followed, so the slot gets files of its own and never a link to production's.
 copy_from() {
     local source="" yes=0 arg conf conf_label shared_text path listed=() wanted=() paths=() from to old size method err
+    local link file
 
     for arg in "$@"; do
         case "$arg" in
@@ -5649,17 +5748,34 @@ copy_from() {
     say "Copying from $source ($PROD_BASE/shared) into $PROJECT ($DEPLOY_BASE/shared):"
     err="$(run_tmp)/sqlite.err"
     for path in "${paths[@]}"; do
-        from="$PROD_BASE/shared/$path"
+        from="$(link_end "$PROD_BASE/shared/$path")"
+        link=""
+        [ ! -L "$PROD_BASE/shared/$path" ] || link="a link in $source"
 
         if [ -e "$from" ]; then
             size="$(du -sh "$from" 2>/dev/null | cut -f1)"
             if ! is_sqlite_file "$from"; then
-                printf '  %s  %s\n' "${size:-?}" "$path"
+                printf '  %s  %s%s\n' "${size:-?}" "$path" "${link:+ ($link; what it points to is copied)}"
             elif method="$(sqlite_copy "$from" 2> "$err")"; then
-                printf '  %s  %s (SQLite database, copied with SQLite %s)\n' "${size:-?}" "$path" "$method"
+                printf '  %s  %s (%sSQLite database, copied with SQLite %s)\n' "${size:-?}" "$path" "${link:+$link to a }" "$method"
             else
-                printf '  %s  %s (SQLite database, cannot be copied safely: %s)\n' "${size:-?}" "$path" "$(sed -n '1p' "$err")"
+                printf '  %s  %s (%sSQLite database, cannot be copied safely: %s)\n' "${size:-?}" "$path" "${link:+$link to a }" \
+                    "$(sed -n '1p' "$err")"
             fi
+
+            [ -d "$from" ] || continue
+
+            while IFS= read -r file; do
+                printf '       %s (env file, not copied)\n' "$path/${file#"$from"/}"
+            done < <(env_files_in "$from")
+
+            while IFS= read -r file; do
+                if method="$(sqlite_copy "$file" 2> "$err")"; then
+                    printf '       %s (SQLite database, copied with SQLite %s)\n' "$path/${file#"$from"/}" "$method"
+                else
+                    printf '       %s (SQLite database, cannot be copied safely: %s)\n' "$path/${file#"$from"/}" "$(sed -n '1p' "$err")"
+                fi
+            done < <(sqlite_files_in "$from")
         else
             printf '  -  %s (missing in %s; the slot keeps its own)\n' "$path" "$source"
         fi
@@ -5688,7 +5804,7 @@ copy_from() {
 
     local copied=()
     for path in "${paths[@]}"; do
-        from="$PROD_BASE/shared/$path"
+        from="$(link_end "$PROD_BASE/shared/$path")"
         to="$DEPLOY_BASE/shared/$path"
 
         if [ ! -e "$from" ]; then
@@ -5710,12 +5826,16 @@ copy_from() {
         fi
 
         cp -a "$from" "$COPY_TMP" || fail "could not copy $path; the slot's $path is unchanged"
+        [ ! -d "$COPY_TMP" ] || copy_from_folder "$path" "$from" "$to"
 
-        # A folder cannot be renamed over another, so the old one moves aside first.
+        # A folder cannot be renamed over another, so the old one moves aside first. on_exit puts
+        # it back when the run stops in between.
         if [ -d "$to" ]; then
+            COPY_OLD="$old"
             mv "$to" "$old"
             mv "$COPY_TMP" "$to" || { mv "$old" "$to"; fail "could not put $path in place; the slot's $path is unchanged"; }
             rm -rf "$old"
+            COPY_OLD=""
         else
             mv -f "$COPY_TMP" "$to" || fail "could not put $path in place; the slot's $path is unchanged"
         fi

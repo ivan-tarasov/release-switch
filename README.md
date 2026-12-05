@@ -992,7 +992,8 @@ steps change together with the code. Every step runs in the release folder, with
 
 ```bash
 # Paths under the release that live in shared/ instead. Quote one with a space; a leading / or ..
-# is refused.
+# is refused. So is a path inside another one (storage with storage/app), or the same path twice:
+# list the outer path alone, or only the paths inside it.
 SHARED=(.env storage database/database.sqlite)
 
 # Optional. Paths copied from the live release before the build, so Composer only installs what

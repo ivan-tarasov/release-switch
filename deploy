@@ -1775,6 +1775,75 @@ check_shared_path() {
     esac
 }
 
+# Prints SHARED path $1 without ./ parts, doubled slashes and a trailing slash.
+shared_path_norm() {
+    local path="/$1/"
+
+    while :; do
+        case "$path" in
+            *//*) path="${path//\/\///}" ;;
+            */./*) path="${path//\/.\///}" ;;
+            *) break ;;
+        esac
+    done
+
+    path="${path#/}"
+    printf '%s' "${path%/}"
+}
+
+# Prints what is wrong when two of the SHARED paths ($@) are the same, or one is inside another, in
+# any order; nothing otherwise. Linking the inner path would delete its data in shared/ through
+# the link of the outer one.
+shared_overlap() {
+    local paths=("$@") norms=() path i j inner outer
+
+    for path in "$@"; do
+        norms+=("$(shared_path_norm "$path")")
+    done
+
+    for ((i = 0; i < $#; i++)); do
+        for ((j = i + 1; j < $#; j++)); do
+            if [ "${norms[$i]}" = "${norms[$j]}" ]; then
+                if [ "${paths[$i]}" = "${paths[$j]}" ]; then
+                    printf "'%s' is listed twice; list it once" "${paths[$i]}"
+                else
+                    printf "'%s' and '%s' are the same path; list it once" "${paths[$i]}" "${paths[$j]}"
+                fi
+
+                return
+            fi
+
+            case "${norms[$j]}/" in
+                "${norms[$i]}"/*) inner="$j" outer="$i" ;;
+                *)
+                    case "${norms[$i]}/" in
+                        "${norms[$j]}"/*) inner="$i" outer="$j" ;;
+                        *) continue ;;
+                    esac
+                    ;;
+            esac
+
+            printf "'%s' is inside '%s'; keep only '%s', or only the paths inside it" \
+                "${paths[$inner]}" "${paths[$outer]}" "${paths[$outer]}"
+
+            return
+        done
+    done
+}
+
+# Fails unless the SHARED paths ($@) stay inside the release and none is the same as, or inside,
+# another one.
+check_shared_paths() {
+    local path overlap
+
+    for path in "$@"; do
+        check_shared_path "$path"
+    done
+
+    overlap="$(shared_overlap "$@")"
+    [ -z "$overlap" ] || fail "SHARED: $overlap"
+}
+
 # Deletes CLEAR_PATHS (e.g. tests) from the new release. Checks every path before deleting any.
 # deploy.conf and .git stay: later commands read them from the release.
 clear_paths() {
@@ -1797,12 +1866,26 @@ clear_paths() {
     done
 }
 
+# Fails when a folder above SHARED path $1 is a link in the release (the repo may commit one):
+# deleting the path would then go through the link and delete outside the release.
+check_shared_parents() {
+    local rest at="$RELEASE_DIR"
+    rest="$(shared_path_norm "$1")"
+
+    while [[ "$rest" == */* ]]; do
+        at="$at/${rest%%/*}"
+        rest="${rest#*/}"
+        [ ! -L "$at" ] || fail "cannot link SHARED path '$1': ${at#"$RELEASE_DIR"/} is a link in the release" \
+            "put the link itself in SHARED, or remove it from the repo"
+    done
+}
+
 link_shared() {
     local path
 
     for path in ${SHARED[@]+"${SHARED[@]}"}; do
-        check_shared_path "$path"
         [ -e "$DEPLOY_BASE/shared/$path" ] || fail "shared/$path is missing (run init, or create it)"
+        check_shared_parents "$path"
 
         rm -rf "${RELEASE_DIR:?}/$path"
         mkdir -p "$(dirname "$RELEASE_DIR/$path")"
@@ -2560,6 +2643,7 @@ deploy() {
     printf '%s\n' "$NEW_RELEASE" > "$RELEASE_DIR/RELEASE"
 
     load_conf "$RELEASE_DIR"
+    check_shared_paths ${SHARED[@]+"${SHARED[@]}"}
     clear_paths
     link_shared
     copy_from_live
@@ -4845,7 +4929,7 @@ check_backups() {
 # A health check. Changes nothing, apart from remembering the last alert. Exits with 1 if
 # anything is wrong.
 check() {
-    local live dir broken minutes running=0
+    local live dir broken overlap minutes running=0
     CHECK_FAILED=0
     CHECK_PROBLEMS=""
     CHECK_KEYS=""
@@ -4880,7 +4964,13 @@ check() {
                 && for path in ${SHARED[@]+"${SHARED[@]}"}; do [ -e "$path" ] || printf '%s ' "$path"; done)" \
                 || broken="deploy.conf does not load "
 
-            if [ -n "$broken" ]; then
+            # shellcheck source=/dev/null
+            overlap="$(cd "$dir" && SHARED=() && . ./deploy.conf > /dev/null 2>&1 \
+                && shared_overlap ${SHARED[@]+"${SHARED[@]}"})" || overlap=""
+
+            if [ -n "$overlap" ]; then
+                check_bad "shared: $overlap; the next deploy stops on it"
+            elif [ -n "$broken" ]; then
                 check_bad "shared: missing ${broken% }"
             else
                 check_ok "shared: all present"
@@ -4979,7 +5069,7 @@ conf_facts() (
 # release, and goes on after a problem. Writes only in the run's temp folder: no base folder,
 # lock or alert state. Exits with 1 if anything is wrong.
 check_setup() {
-    local repo="$REPO_URL" tip="" tmp conf="" facts="" listed path bad="" absent="" php composer bins=() names
+    local repo="$REPO_URL" tip="" tmp conf="" facts="" listed path paths=() overlap bad="" absent="" php composer bins=() names
     CHECK_FAILED=0
     CHECK_PROBLEMS=""
     CHECK_KEYS=""
@@ -5038,6 +5128,7 @@ check_setup() {
     bad=""
     while IFS= read -r path; do
         [ -n "$path" ] || continue
+        paths+=("$path")
         case "/$path/" in
             //* | */../*) bad+="$path " ;;
             *) [ -e "$DEPLOY_BASE/shared/$path" ] || absent+="$path " ;;
@@ -5050,6 +5141,8 @@ check_setup() {
         check_ok "shared: none listed in deploy.conf"
     elif [ -n "$bad" ]; then
         check_bad "shared: ${bad% } must stay inside the release: no leading / and no .."
+    elif overlap="$(shared_overlap ${paths[@]+"${paths[@]}"})" && [ -n "$overlap" ]; then
+        check_bad "shared: $overlap"
     elif [ -z "$DEPLOY_BASE" ] || [ ! -d "$DEPLOY_BASE" ]; then
         check_bad "shared: no base folder yet (${DEPLOY_BASE:-DEPLOY_BASE not set}); run init, or create ${absent% } in <base>/shared/"
     elif [ -n "$absent" ]; then
@@ -5487,7 +5580,7 @@ copy_sqlite_path() {
 # first on a terminal, unless --yes. Each path is copied to a temp name and renamed into place; a
 # SQLite database is copied with sqlite_copy, within STEP_TIMEOUT.
 copy_from() {
-    local source="" yes=0 arg conf conf_label shared_text path wanted=() paths=() from to old size method err
+    local source="" yes=0 arg conf conf_label shared_text path listed=() wanted=() paths=() from to old size method err
 
     for arg in "$@"; do
         case "$arg" in
@@ -5529,6 +5622,11 @@ copy_from() {
     shared_text="$(SHARED=() && . "$conf" && printf '%s\n' ${SHARED[@]+"${SHARED[@]}"})" \
         || fail "cannot read SHARED from $conf"
     say "SHARED from $conf_label"
+
+    while IFS= read -r path; do
+        [ -z "$path" ] || listed+=("$path")
+    done <<< "$shared_text"
+    check_shared_paths ${listed[@]+"${listed[@]}"}
 
     if [ ${#wanted[@]} -eq 0 ]; then
         while IFS= read -r path; do
@@ -5753,7 +5851,7 @@ move_to_shared() {
 }
 
 init() {
-    local checkout="${1:-}" dry_run=0 path
+    local checkout="${1:-}" dry_run=0 path paths=()
 
     [ -n "$checkout" ] || usage_fail init
     [ -d "$checkout" ] || fail "$checkout is not a folder"
@@ -5768,18 +5866,21 @@ init() {
     [ -f "$checkout/deploy.conf" ] || fail "$checkout has no deploy.conf; update it to a commit that has one" \
         "add one to the repo, see README.md#deployconf"
 
-    resolve_base
-
     # Only SHARED is needed, so the steps are not loaded into this shell.
     local shared
     # shellcheck source=/dev/null
     shared="$(SHARED=() && . "$checkout/deploy.conf" && printf '%s\n' ${SHARED[@]+"${SHARED[@]}"})"
 
     while IFS= read -r path; do
-        [ -n "$path" ] || continue
-        check_shared_path "$path"
-        move_to_shared "$checkout/$path" "$DEPLOY_BASE/shared/$path" "$dry_run"
+        [ -z "$path" ] || paths+=("$path")
     done <<< "$shared"
+    check_shared_paths ${paths[@]+"${paths[@]}"}
+
+    resolve_base
+
+    for path in ${paths[@]+"${paths[@]}"}; do
+        move_to_shared "$checkout/$path" "$DEPLOY_BASE/shared/$path" "$dry_run"
+    done
 
     if [ "$dry_run" -eq 0 ]; then
         mkdir -p "$DEPLOY_BASE/releases"

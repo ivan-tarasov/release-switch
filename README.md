@@ -961,6 +961,13 @@ It holds the slot's lock for the whole copy. Each path is copied to a temp name 
 renamed into place, so a failed copy never leaves half a file; a path missing in production keeps
 the slot's own, with a warning. The slot's `deploy.log` gets a `copy-from` line.
 
+The slot never shares files with production. A `SHARED` path that is a link in production is
+followed: the folder or file it points to is copied, and the list says so. A link inside a copied
+folder that points into production's folder stops the copy; other links are copied as they are.
+Env files inside a copied folder (`.env`, `*.env`, `.env.*`) are left out, and the slot's own in
+that folder are kept; the list names them. When a run is stopped while a folder is swapped, the
+slot's old folder is put back.
+
 A path that is a SQLite database (a file that starts with the SQLite header) is copied with SQLite
 itself, not `cp`, through PHP (`PHP_BIN`) into a temp file: `VACUUM INTO` when PHP's SQLite is 3.27
 or newer and `pdo_sqlite` is there, else the online backup API, `SQLite3::backup()` (PHP 7.4+, the
@@ -970,10 +977,9 @@ file. Production's `-wal` and `-shm` are not copied, and the slot's old ones are
 and the output say which paths are copied as SQLite, and with which method. When neither method is
 there, it stops with the reason (the SQLite version, the missing extension). When the copy or the
 check fails or runs past `STEP_TIMEOUT`, it stops with an error too. Either way the slot's file
-stays as it was. Put the database file
-itself in `SHARED` (`database/database.sqlite`): a database inside a copied folder is copied with
-`cp`, which is safe only while production is idle. For MySQL or Postgres this copies files only
-(like `storage/`), not the database.
+stays as it was. A database inside a copied folder is found by its header and copied the same way;
+the list names it, and when it fails the slot's whole folder stays as it was. For MySQL or Postgres
+this copies files only (like `storage/`), not the database.
 
 The steps of `deploy.conf` see `DEPLOY_SLOT` (`s1`, empty in production) and `DEPLOY_HOST` (the
 host of the check URL, like `s1.example.com`), e.g. to skip a step on staging:

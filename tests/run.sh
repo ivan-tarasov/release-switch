@@ -4034,6 +4034,103 @@ for bad in '../outside' '/etc' 'data/../../outside'; do
 done
 check "init and deploy handle a SHARED path with a space; ../outside, /etc and data/../../outside are refused"
 
+step "A SHARED path inside another one is refused before anything is touched"
+NEST="$WORK/nest"
+mkdir -p "$NEST/src" "$NEST/victim/app" "$NEST/base/shared/storage/app" "$NEST/base/shared/storage-old" \
+    "$NEST/base/shared/uploads" "$NEST/base/shared/a/b" "$NEST/base/shared/a/c" "$NEST/base/shared/linked/app"
+printf 'user data\n' > "$NEST/base/shared/storage/app/keep.txt"
+printf 'not in shared\n' > "$NEST/victim/app/keep.txt"
+git init --quiet --bare "$NEST/repo.git"
+git -C "$NEST/src" init --quiet -b main
+# Commits a deploy.conf with SHARED list $1 and pushes it. The build step logs each run.
+nest_conf() {
+    # shellcheck disable=SC2016 # Expanded by the engine, in the build step.
+    printf 'SHARED=(%s)\nbuild() { printf "%%s\\n" "$RELEASE_NAME" >> "%s"; }\n' "$1" "$NEST/steps.log" > "$NEST/src/deploy.conf"
+    git -C "$NEST/src" add -A
+    git -C "$NEST/src" -c user.name=test -c user.email=test@example.com commit --quiet -m "SHARED $1"
+    git -C "$NEST/src" push --quiet "$NEST/repo.git" main
+}
+# Runs the engine with the words after the message; fails unless it stops with that text and
+# leaves shared/, the live release and the step log alone.
+nest_refused() {
+    local message="$1"
+    shift
+    if "$@" > /dev/null 2> "$NEST/err"; then
+        fail "$* worked with SHARED=($list)"
+    fi
+    grep -qF "$message" "$NEST/err" || { cat "$NEST/err"; fail "$* with SHARED=($list): no message $message"; }
+    find "$NEST/base/shared" ! -type l | sort | diff "$NEST/shared-files" - > /dev/null || fail "$* with SHARED=($list) changed shared/"
+    [ "$(cat "$NEST/base/shared/storage/app/keep.txt")" = "user data" ] || fail "$* with SHARED=($list) lost data in shared/storage/app"
+    [ "$(readlink "$NEST/base/current")" = "$live" ] || fail "$* with SHARED=($list) changed the live release"
+    [ "$(wc -l < "$NEST/steps.log" | tr -d ' ')" = 1 ] || fail "$* with SHARED=($list) ran a step"
+}
+cat > "$WORK/projects/nest.env" <<EOF
+DEPLOY_BASE="$NEST/base"
+CHECK_URL="http://127.0.0.1:$PORT/"
+CHECK_VERSION=0
+REPO_URL="file://$NEST/repo.git"
+DEPLOY_BRANCH=main
+STAGING_SERVERS=1
+STAGING_URL="http://{slot}.localhost:$PORT/"
+EOF
+sed "s#^DEPLOY_BASE=.*#DEPLOY_BASE=\"$NEST/init/base\"#" "$WORK/projects/nest.env" > "$WORK/projects/nest-init.env"
+
+# Paths next to each other, and with the same start, are fine.
+nest_conf 'storage storage-old uploads a/b a/c'
+deploy nest > "$NEST/log" 2>&1 || { cat "$NEST/log"; fail "a deploy with SHARED paths next to each other failed"; }
+for path in storage storage-old uploads a/b a/c; do
+    [ "$(readlink "$NEST/base/current/$path")" = "$NEST/base/shared/$path" ] || fail "SHARED path $path is not linked"
+done
+[ "$(cat "$NEST/base/current/storage/app/keep.txt")" = "user data" ] || fail "the release does not see shared/storage"
+live="$(readlink "$NEST/base/current")"
+cp "$NEST/base/current/deploy.conf" "$NEST/good.conf"
+git clone --quiet "file://$NEST/repo.git" "$NEST/old"
+mkdir -p "$NEST/old/storage/app"
+printf 'old data\n' > "$NEST/old/storage/app/keep.txt"
+find "$NEST/base/shared" ! -type l | sort > "$NEST/shared-files"
+
+while IFS='|' read -r list message; do
+    nest_conf "$list"
+    nest_refused "SHARED: $message" deploy nest
+    nest_refused "SHARED: $message" deploy nest@s1
+    git -C "$NEST/old" pull --quiet
+    nest_refused "SHARED: $message" deploy nest-init init "$NEST/old"
+    [ ! -e "$NEST/init/base" ] || fail "a refused init with SHARED=($list) made the base folder"
+    [ ! -L "$NEST/old/storage" ] && [ "$(cat "$NEST/old/storage/app/keep.txt")" = "old data" ] \
+        || fail "a refused init with SHARED=($list) moved storage"
+    nest_refused "FAIL  nest: shared: $message" deploy nest check --setup
+    # copy-from and check read the live deploy.conf.
+    cp "$NEST/src/deploy.conf" "$NEST/base/current/deploy.conf"
+    nest_refused "SHARED: $message" deploy nest@s1 copy-from nest --yes
+    [ ! -e "$NEST/s1/shared/storage" ] || fail "a refused copy-from with SHARED=($list) copied storage"
+    nest_refused "FAIL  nest: shared: $message; the next deploy stops on it" deploy nest check
+    cp "$NEST/good.conf" "$NEST/base/current/deploy.conf"
+done <<'EOF'
+storage storage/app|'storage/app' is inside 'storage'; keep only 'storage', or only the paths inside it
+storage/app storage|'storage/app' is inside 'storage'; keep only 'storage', or only the paths inside it
+uploads a/b/deep storage a/b|'a/b/deep' is inside 'a/b'; keep only 'a/b', or only the paths inside it
+storage storage|'storage' is listed twice; list it once
+storage storage/|'storage' and 'storage/' are the same path; list it once
+storage/ storage/app|'storage/app' is inside 'storage/'; keep only 'storage/', or only the paths inside it
+storage ./storage/app|'./storage/app' is inside 'storage'; keep only 'storage', or only the paths inside it
+storage//app/ ./storage|'storage//app/' is inside './storage'; keep only './storage', or only the paths inside it
+EOF
+check "storage with storage/app is refused in any order, as equal paths, with a trailing slash, ./ or //, by deploy, a slot, init, copy-from, check --setup and check; shared/ stays as it was"
+
+# A link that the repo commits above a SHARED path: deleting the path would go through it.
+ln -s ../../../victim "$NEST/src/linked"
+list='linked/app'
+nest_conf "$list"
+nest_refused "cannot link SHARED path 'linked/app': linked is a link in the release" deploy nest
+[ "$(cat "$NEST/victim/app/keep.txt")" = "not in shared" ] || fail "linking SHARED path linked/app deleted through a link of the repo"
+[ ! -L "$NEST/victim/app" ] || fail "linking SHARED path linked/app wrote through a link of the repo"
+git -C "$NEST/src" rm --quiet linked
+nest_conf 'storage a/b'
+deploy nest > "$NEST/log" 2>&1 || { cat "$NEST/log"; fail "a deploy after the refused ones failed"; }
+[ "$(readlink "$NEST/base/current/a/b")" = "$NEST/base/shared/a/b" ] || fail "a/b is not linked after the refused deploys"
+rm -rf "$NEST" "$WORK/projects/nest.env" "$WORK/projects/nest-init.env"
+check "a SHARED path under a link of the repo is refused and nothing behind the link is deleted"
+
 step "CLEAR_PATHS refuses deploy.conf, .git, a leading /, . and .. before deleting anything"
 for bad in 'deploy.conf' '.git' '.git/hooks' '/etc' '../outside' 'tests/../deploy.conf' '.' ''; do
     sed -i.bak -e 's#^SHARED=.*#SHARED=(.env data "user files")#' \

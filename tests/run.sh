@@ -3090,6 +3090,166 @@ else
     check "skipped: PHP has no pdo_sqlite, so the SQLite copy-from cases did not run"
 fi
 
+step "copy-from copies what a linked SHARED path points to, and stops on a link into production"
+conf="$SLOT/current/deploy.conf"
+cp "$conf" "$WORK/slot-deploy.conf"
+printf 'SHARED+=(linked linked.txt store)\n' >> "$conf"
+mkdir -p "$WORK/elsewhere/linked" "$BASE/shared/store/sub" "$SLOT/shared/store"
+printf 'production file\n' > "$WORK/elsewhere/linked/file.txt"
+printf 'production text\n' > "$WORK/elsewhere/real.txt"
+ln -s "$WORK/elsewhere/linked" "$BASE/shared/linked"
+ln -s ../../elsewhere/real.txt "$BASE/shared/linked.txt"
+# What copy-from left in the slot before: the same links, so the slot wrote to production's files.
+ln -s "$WORK/elsewhere/linked" "$SLOT/shared/linked"
+ln -s "$WORK/elsewhere/real.txt" "$SLOT/shared/linked.txt"
+deploy fixture@s1 copy-from fixture linked linked.txt --yes > "$WORK/copy.log" 2>&1 \
+    || { cat "$WORK/copy.log"; fail "copy-from of a linked SHARED path failed"; }
+cat "$WORK/copy.log"
+grep -qE "^ +[0-9.]+[A-Z]?  linked \(a link in fixture; what it points to is copied\)$" "$WORK/copy.log" \
+    || fail "copy-from does not list linked as a link"
+[ -d "$SLOT/shared/linked" ] && [ ! -L "$SLOT/shared/linked" ] || fail "the slot's linked is still a link to production's folder"
+[ -f "$SLOT/shared/linked.txt" ] && [ ! -L "$SLOT/shared/linked.txt" ] || fail "the slot's linked.txt is still a link to production's file"
+[ "$(cat "$SLOT/shared/linked/file.txt")" = "production file" ] || fail "what linked points to was not copied"
+[ "$(cat "$SLOT/shared/linked.txt")" = "production text" ] || fail "what linked.txt points to was not copied"
+printf 'slot file\n' > "$SLOT/shared/linked/file.txt"
+printf 'slot text\n' > "$SLOT/shared/linked.txt"
+[ "$(cat "$WORK/elsewhere/linked/file.txt")" = "production file" ] && [ "$(cat "$WORK/elsewhere/real.txt")" = "production text" ] \
+    || fail "a write in the slot changed production's files"
+[ -L "$BASE/shared/linked" ] && [ -L "$BASE/shared/linked.txt" ] || fail "copy-from changed production's links"
+# A link inside a folder that points into production stops the copy.
+printf 'production store\n' > "$BASE/shared/store/keep.txt"
+printf 'slot store\n' > "$SLOT/shared/store/old.txt"
+ln -s "$BASE/shared/data" "$BASE/shared/store/sub/prod-data"
+ln -s keep.txt "$BASE/shared/store/inside.txt"
+if deploy fixture@s1 copy-from fixture store --yes > "$WORK/copy.log" 2>&1; then
+    cat "$WORK/copy.log"
+    fail "copy-from copied a link into production"
+fi
+grep -q "store/sub/prod-data is a link to production's files ($BASE/shared/data); the slot's store is unchanged" "$WORK/copy.log" \
+    || { cat "$WORK/copy.log"; fail "no message for a link into production inside a folder"; }
+[ "$(cat "$SLOT/shared/store/old.txt")" = "slot store" ] && [ ! -e "$SLOT/shared/store/keep.txt" ] \
+    || fail "a refused copy changed the slot's store"
+rm "$BASE/shared/store/sub/prod-data"
+deploy fixture@s1 copy-from fixture store --yes > "$WORK/copy.log" 2>&1 || { cat "$WORK/copy.log"; fail "copy-from of store failed"; }
+[ "$(readlink "$SLOT/shared/store/inside.txt")" = keep.txt ] || fail "a link that stays inside the folder was not copied as a link"
+[ -z "$(find "$SLOT/shared" -maxdepth 2 \( -name '*.copy-from.*' -o -name '*.old.*' \))" ] || fail "copy-from left a temp copy behind"
+rm -rf "$BASE/shared/linked" "$BASE/shared/linked.txt" "$SLOT/shared/linked" "$SLOT/shared/linked.txt" "$WORK/elsewhere"
+check "copy-from copied the folder and the file behind a linked SHARED path, replaced the slot's old links to production, kept a link that stays inside a folder, and stopped on one into production"
+
+step "copy-from leaves env files inside a folder out and keeps the slot's own"
+printf 'PROD_SECRET=1\n' > "$BASE/shared/store/.env"
+printf 'PROD_SECRET=2\n' > "$BASE/shared/store/sub/.env.local"
+printf 'PROD_SECRET=3\n' > "$BASE/shared/store/sub/app.env"
+printf 'SLOT_SECRET=1\n' > "$SLOT/shared/store/.env"
+mkdir -p "$SLOT/shared/store/gone"
+printf 'SLOT_SECRET=2\n' > "$SLOT/shared/store/gone/.env"
+deploy fixture@s1 copy-from fixture store --yes > "$WORK/copy.log" 2>&1 || { cat "$WORK/copy.log"; fail "copy-from of store failed"; }
+cat "$WORK/copy.log"
+for file in store/.env store/sub/.env.local store/sub/app.env; do
+    grep -qE "^ +$file \(env file, not copied\)$" "$WORK/copy.log" || fail "copy-from does not list $file as not copied"
+done
+grep -q "Not copied from store, as env files: " "$WORK/copy.log" || fail "copy-from does not say which env files it left out"
+grep -q "the slot's store/gone/.env is not kept: fixture has no folder store/gone" "$WORK/copy.log" \
+    || fail "no warning for an env file of the slot that cannot be kept"
+! grep -rq PROD_SECRET "$SLOT/shared/store" || fail "copy-from copied an env file inside a folder"
+[ "$(cat "$SLOT/shared/store/.env")" = "SLOT_SECRET=1" ] || fail "copy-from did not keep the slot's own env file inside a folder"
+[ ! -e "$SLOT/shared/store/sub/.env.local" ] && [ ! -e "$SLOT/shared/store/sub/app.env" ] || fail "an env file is in the slot's store/sub"
+[ "$(cat "$SLOT/shared/store/keep.txt")" = "production store" ] || fail "the other files of store were not copied"
+grep -q "PROD_SECRET=1" "$BASE/shared/store/.env" || fail "copy-from changed production's env file"
+rm -f "$BASE/shared/store/.env" "$BASE/shared/store/sub/.env.local" "$BASE/shared/store/sub/app.env"
+check "copy-from left .env, .env.local and app.env inside store/ out, listed them, and kept the slot's own store/.env"
+
+step "copy-from copies a SQLite database inside a folder with SQLite"
+if php -r 'exit(extension_loaded("pdo_sqlite") ? 0 : 1);'; then
+    mkdir -p "$BASE/shared/store/db" "$SLOT/shared/store/db"
+    sql "$BASE/shared/store/db/app.sqlite" "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+    sql "$BASE/shared/store/db/app.sqlite" "INSERT INTO t (v) VALUES ('one'), ('two')"
+    # A stale -shm next to production's file must not reach the slot.
+    printf 'not a wal\n' > "$BASE/shared/store/db/app.sqlite-shm"
+    cp "$BASE/shared/store/db/app.sqlite" "$WORK/prod-app.sqlite"
+    cp -R "$SLOT/shared/store" "$WORK/slot-store"
+    if DEPLOY_TEST_SQLITE=none deploy fixture@s1 copy-from fixture store --yes > "$WORK/copy.log" 2>&1; then
+        cat "$WORK/copy.log"
+        fail "copy-from of a folder with a SQLite database did not fail without a safe copy"
+    fi
+    grep -q "store/db/app.sqlite (SQLite database, cannot be copied safely: SQLite 3.26.0 is older than 3.27, no sqlite3)" "$WORK/copy.log" \
+        || { cat "$WORK/copy.log"; fail "copy-from does not list why store/db/app.sqlite cannot be copied"; }
+    grep -q "store/db/app.sqlite cannot be copied safely with .*; the slot's store/db/app.sqlite is unchanged" "$WORK/copy.log" \
+        || fail "no reason when a database inside a folder cannot be copied safely"
+    diff -r "$WORK/slot-store" "$SLOT/shared/store" > /dev/null || fail "a refused copy changed the slot's store"
+    [ -z "$(find "$SLOT/shared" -maxdepth 1 \( -name '*.copy-from.*' -o -name '*.old.*' \))" ] || fail "a refused copy left a temp copy behind"
+    deploy fixture@s1 copy-from fixture store --yes > "$WORK/copy.log" 2>&1 || { cat "$WORK/copy.log"; fail "copy-from of store failed"; }
+    cat "$WORK/copy.log"
+    grep -qE "^ +store/db/app.sqlite \(SQLite database, copied with SQLite VACUUM INTO\)$" "$WORK/copy.log" \
+        || fail "copy-from does not list store/db/app.sqlite as a SQLite database"
+    grep -q "Copied store/db/app.sqlite with SQLite (VACUUM INTO, integrity_check ok)" "$WORK/copy.log" \
+        || fail "copy-from does not say it copied store/db/app.sqlite with SQLite"
+    [ "$(sql "$SLOT/shared/store/db/app.sqlite" "PRAGMA integrity_check")" = ok ] || fail "the copied database fails integrity_check"
+    [ "$(sql "$SLOT/shared/store/db/app.sqlite" "SELECT count(*) FROM t")" = 2 ] || fail "the copied database lacks rows"
+    [ ! -e "$SLOT/shared/store/db/app.sqlite-shm" ] || fail "copy-from copied production's -shm next to the database"
+    [ -z "$(find "$SLOT/shared/store" -name '*.copy-from.*')" ] || fail "copy-from left a temp copy inside store"
+    cmp -s "$WORK/prod-app.sqlite" "$BASE/shared/store/db/app.sqlite" || fail "copy-from changed production's database"
+    # A SHARED path that is a link to a database gets the same copy.
+    printf 'SHARED+=(linked.sqlite)\n' >> "$conf"
+    mkdir "$WORK/elsewhere"
+    cp "$WORK/prod-app.sqlite" "$WORK/elsewhere/real.sqlite"
+    ln -s "$WORK/elsewhere/real.sqlite" "$BASE/shared/linked.sqlite"
+    deploy fixture@s1 copy-from fixture linked.sqlite --yes > "$WORK/copy.log" 2>&1 \
+        || { cat "$WORK/copy.log"; fail "copy-from of a linked SQLite database failed"; }
+    cat "$WORK/copy.log"
+    grep -qE "^ +[0-9.]+[A-Z]?  linked.sqlite \(a link in fixture to a SQLite database, copied with SQLite VACUUM INTO\)$" "$WORK/copy.log" \
+        || fail "copy-from does not list linked.sqlite as a link to a SQLite database"
+    grep -q "Copied linked.sqlite with SQLite (VACUUM INTO, integrity_check ok)" "$WORK/copy.log" \
+        || fail "copy-from does not say it copied linked.sqlite with SQLite"
+    [ -f "$SLOT/shared/linked.sqlite" ] && [ ! -L "$SLOT/shared/linked.sqlite" ] || fail "the slot's linked.sqlite is a link to production's database"
+    [ "$(sql "$SLOT/shared/linked.sqlite" "SELECT count(*) FROM t")" = 2 ] || fail "the copy of linked.sqlite lacks rows"
+    rm -rf "$BASE/shared/linked.sqlite" "$SLOT/shared/linked.sqlite" "$WORK/elsewhere"
+    check "copy-from copied store/db/app.sqlite and the database behind the link linked.sqlite with VACUUM INTO and checked them, without production's -shm; with no safe copy it failed and left the slot's store as it was"
+else
+    check "skipped: PHP has no pdo_sqlite, so the SQLite database inside a folder was not copied"
+fi
+cp "$WORK/slot-deploy.conf" "$conf"
+rm -rf "$BASE/shared/store" "$SLOT/shared/store"
+
+step "an interrupted copy-from leaves the slot's old folder in place"
+printf 'slot data\n' > "$SLOT/shared/data/note.txt"
+printf 'slot only\n' > "$SLOT/shared/data/slot-only.txt"
+mkdir -p "$WORK/stopmv" "$WORK/stoprm"
+# Stops the engine in the middle of the swap: after the old folder moved aside, before the new one
+# is in place.
+cat > "$WORK/stopmv/mv" <<EOF
+#!/bin/sh
+case "\$1" in
+    *.copy-from.*) kill -TERM "\$PPID"; exit 0 ;;
+esac
+exec "$(command -v mv)" "\$@"
+EOF
+# Stops it once after the swap, before the old folder is removed.
+cat > "$WORK/stoprm/rm" <<EOF
+#!/bin/sh
+case "\$#\$2" in
+    2*.old.*) [ -e "$WORK/stoprm/done" ] || { touch "$WORK/stoprm/done"; kill -TERM "\$PPID"; exit 0; } ;;
+esac
+exec "$(command -v rm)" "\$@"
+EOF
+chmod +x "$WORK/stopmv/mv" "$WORK/stoprm/rm"
+code=0
+PATH="$WORK/stopmv:$PATH" deploy fixture@s1 copy-from fixture data --yes > "$WORK/copy.log" 2>&1 || code=$?
+[ "$code" = 143 ] || { cat "$WORK/copy.log"; fail "copy-from stopped in the swap exited with $code, not 143"; }
+slot_data_kept || fail "copy-from stopped in the swap did not leave the slot's old data/ in place"
+[ -z "$(find "$SLOT/shared" -maxdepth 1 \( -name '*.copy-from.*' -o -name '*.old.*' \))" ] \
+    || fail "copy-from stopped in the swap left a temp folder behind"
+[ ! -e "$SLOT/.deploy.lock" ] || fail "copy-from stopped in the swap left the lock behind"
+code=0
+PATH="$WORK/stoprm:$PATH" deploy fixture@s1 copy-from fixture data --yes > "$WORK/copy.log" 2>&1 || code=$?
+[ "$code" = 143 ] || { cat "$WORK/copy.log"; fail "copy-from stopped after the swap exited with $code, not 143"; }
+[ -e "$WORK/stoprm/done" ] || fail "the swap of data/ was not stopped"
+diff -r "$BASE/shared/data" "$SLOT/shared/data" > /dev/null || fail "copy-from stopped after the swap did not leave the new data/ in place"
+[ -z "$(find "$SLOT/shared" -maxdepth 1 \( -name '*.copy-from.*' -o -name '*.old.*' \))" ] \
+    || fail "copy-from stopped after the swap left the old folder behind"
+printf 'slot data\n' > "$SLOT/shared/data/note.txt"
+check "copy-from stopped in the swap put the slot's old data/ back; stopped after it, it removed the old folder; no temp folder or lock stayed"
+
 step "copy-from asks on a terminal"
 # Types keys $2 into the terminal once text $1 shows in log $LOG one more time than in the pairs
 # before it, for each pair; waits 30 seconds at most for each text. Stops once the command has

@@ -3052,6 +3052,104 @@ EOF
         check "skipped: PHP has no SQLite3::backup(), so the backup API case did not run"
     fi
 
+    step "copy-from opens production's SQLite database read-only"
+    # Leaves production's db/app.sqlite in WAL mode, 200 rows in its -wal file, no connection open,
+    # and keeps copies of both files with their times in $WORK.
+    stopped_writer() {
+        chmod -R u+w "$BASE/shared/db"
+        rm -f "$BASE/shared/db/app.sqlite"*
+        sql "$BASE/shared/db/app.sqlite" "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"
+        start_writer
+        kill -9 "$writer"
+        wait "$writer" 2> /dev/null || true
+        [ -s "$BASE/shared/db/app.sqlite-wal" ] || fail "the stopped writer left no -wal file"
+        cp -p "$BASE/shared/db/app.sqlite" "$WORK/prod-app.sqlite"
+        cp -p "$BASE/shared/db/app.sqlite-wal" "$WORK/prod-app.sqlite-wal"
+        sleep 1
+    }
+    # Fails when production's db/app.sqlite or its -wal file is not as stopped_writer left it.
+    production_unchanged() {
+        local file
+
+        for file in app.sqlite app.sqlite-wal; do
+            cmp -s "$WORK/prod-$file" "$BASE/shared/db/$file" || fail "copy-from with $1 changed production's db/$file"
+            [ ! "$BASE/shared/db/$file" -nt "$WORK/prod-$file" ] || fail "copy-from with $1 changed the time of production's db/$file"
+        done
+    }
+    for mode in "" old; do
+        method="VACUUM INTO"
+        [ -z "$mode" ] || method="backup API"
+        if [ -n "$mode" ] && ! php -r 'exit(method_exists("SQLite3", "backup") ? 0 : 1);'; then
+            check "skipped: PHP has no SQLite3::backup(), so the read-only backup API cases did not run"
+            continue
+        fi
+
+        stopped_writer
+        DEPLOY_TEST_SQLITE="$mode" deploy fixture@s1 copy-from fixture db/app.sqlite --yes > "$WORK/copy.log" 2>&1 \
+            || {
+                cat "$WORK/copy.log"
+                fail "copy-from with $method failed on a database nobody has open"
+            }
+        grep -q "Copied db/app.sqlite with SQLite ($method, integrity_check ok)" "$WORK/copy.log" || fail "copy-from did not copy with $method"
+        production_unchanged "$method"
+        [ "$(sql "$SLOT/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'wal'")" = 200 ] \
+            || fail "the $method copy lacks the rows from production's -wal file"
+
+        # Production's folder and files cannot be written to: the -shm file is there, so SQLite can read.
+        stopped_writer
+        chmod a-w "$BASE/shared/db" "$BASE/shared/db"/app.sqlite*
+        if [ -w "$BASE/shared/db" ]; then
+            check "skipped: this user can write anywhere, so the read-only folder cases with $method did not run"
+        else
+            printf 'slot db\n' > "$SLOT/shared/db/app.sqlite"
+            DEPLOY_TEST_SQLITE="$mode" deploy fixture@s1 copy-from fixture db/app.sqlite --yes > "$WORK/copy.log" 2>&1 \
+                || {
+                    cat "$WORK/copy.log"
+                    fail "copy-from with $method failed on a database in a folder it cannot write to"
+                }
+            production_unchanged "$method"
+            [ "$(sql "$SLOT/shared/db/app.sqlite" "SELECT count(*) FROM t WHERE v = 'wal'")" = 200 ] \
+                || fail "the $method copy from a read-only folder lacks the rows from production's -wal file"
+
+            # Without the -shm file SQLite cannot read the -wal file there: stop, do not open read-write.
+            chmod u+w "$BASE/shared/db"
+            rm -f "$BASE/shared/db/app.sqlite-shm"
+            chmod a-w "$BASE/shared/db"
+            cp "$SLOT/shared/db/app.sqlite" "$WORK/slot-app.sqlite"
+            if DEPLOY_TEST_SQLITE="$mode" deploy fixture@s1 copy-from fixture db/app.sqlite --yes > "$WORK/copy.log" 2>&1; then
+                cat "$WORK/copy.log"
+                fail "copy-from with $method copied a WAL database with no -shm file from a folder it cannot write to"
+            fi
+            grep -q "SQLite could not copy db/app.sqlite (.*in WAL mode.*-shm.*); the slot's db/app.sqlite is unchanged" "$WORK/copy.log" \
+                || {
+                    cat "$WORK/copy.log"
+                    fail "copy-from with $method does not say why it cannot read the WAL database"
+                }
+            production_unchanged "$method"
+            [ ! -e "$BASE/shared/db/app.sqlite-shm" ] || fail "copy-from with $method made a -shm file in a folder it cannot write to"
+            cmp -s "$WORK/slot-app.sqlite" "$SLOT/shared/db/app.sqlite" || fail "a refused read-only copy changed the slot's database"
+        fi
+        chmod -R u+w "$BASE/shared/db"
+
+        # A source that is gone is an error, and nothing is made in its place.
+        rm -f "$WORK/gone.sqlite" "$WORK/gone-copy.sqlite"
+        # Runs sqlite_copy of the engine with the arguments after it.
+        engine_sqlite_copy() {
+            DEPLOY_TEST_SQLITE="$mode" PHP_BIN=php bash "$WORK/sqlite-copy.sh" "$ROOT/deploy" "$@" > /dev/null 2>&1
+        }
+        cat > "$WORK/sqlite-copy.sh" <<'EOF'
+. "$1"
+shift
+sqlite_copy "$@"
+EOF
+        engine_sqlite_copy "$WORK/gone.sqlite" || fail "the $method probe failed for a missing database"
+        status=0
+        engine_sqlite_copy "$WORK/gone.sqlite" "$WORK/gone-copy.sqlite" || status=$?
+        [ "$status" -eq 4 ] || fail "the $method copy of a missing database ended with $status, not 4"
+        [ ! -e "$WORK/gone.sqlite" ] || fail "the $method copy made the missing source database"
+    done
+    check "copy-from with VACUUM INTO and with the backup API left production's database and -wal file as they were (bytes and time), also in a folder it cannot write to, copied the rows from the -wal file, stopped with the reason when it cannot read them, and made no file for a missing source"
+
     step "copy-from stops with the reason when SQLite cannot copy safely"
     cp "$SLOT/shared/db/app.sqlite" "$WORK/slot-app.sqlite"
     if DEPLOY_TEST_SQLITE=none deploy fixture@s1 copy-from fixture db/app.sqlite --yes > "$WORK/copy.log" 2>&1; then
@@ -3059,9 +3157,9 @@ EOF
         fail "copy-from with neither VACUUM INTO nor the backup API did not fail"
     fi
     cat "$WORK/copy.log"
-    grep -q "db/app.sqlite (SQLite database, cannot be copied safely: SQLite 3.26.0 is older than 3.27, no sqlite3)" "$WORK/copy.log" \
+    grep -q "db/app.sqlite (SQLite database, cannot be copied safely: SQLite 3.26.0 is older than 3.28, no sqlite3)" "$WORK/copy.log" \
         || fail "copy-from does not list why db/app.sqlite cannot be copied"
-    grep -q "db/app.sqlite cannot be copied safely with .* (SQLite 3.26.0 is older than 3.27, no sqlite3); the slot's db/app.sqlite is unchanged" \
+    grep -q "db/app.sqlite cannot be copied safely with .* (SQLite 3.26.0 is older than 3.28, no sqlite3); the slot's db/app.sqlite is unchanged" \
         "$WORK/copy.log" || fail "no reason when SQLite cannot copy safely"
     cmp -s "$WORK/slot-app.sqlite" "$SLOT/shared/db/app.sqlite" || fail "a refused SQLite copy changed the slot's database"
     [ -z "$(find "$SLOT/shared/db" -name '*.copy-from.*')" ] || fail "a refused SQLite copy left a temp copy behind"
@@ -3172,7 +3270,7 @@ if php -r 'exit(extension_loaded("pdo_sqlite") ? 0 : 1);'; then
         cat "$WORK/copy.log"
         fail "copy-from of a folder with a SQLite database did not fail without a safe copy"
     fi
-    grep -q "store/db/app.sqlite (SQLite database, cannot be copied safely: SQLite 3.26.0 is older than 3.27, no sqlite3)" "$WORK/copy.log" \
+    grep -q "store/db/app.sqlite (SQLite database, cannot be copied safely: SQLite 3.26.0 is older than 3.28, no sqlite3)" "$WORK/copy.log" \
         || { cat "$WORK/copy.log"; fail "copy-from does not list why store/db/app.sqlite cannot be copied"; }
     grep -q "store/db/app.sqlite cannot be copied safely with .*; the slot's store/db/app.sqlite is unchanged" "$WORK/copy.log" \
         || fail "no reason when a database inside a folder cannot be copied safely"

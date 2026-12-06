@@ -5507,7 +5507,8 @@ sqlite_files_in() {
 }
 
 # Copies SQLite database $1 to $2 with SQLite itself, so a write during the copy cannot break it and
-# rows still in the -wal file are in it, then checks the copy. Uses VACUUM INTO (SQLite 3.27+,
+# rows still in the -wal file are in it, then checks the copy. Opens $1 read-only, so it is never
+# changed or made. Uses VACUUM INTO (SQLite 3.28+, the first that runs it on a read-only database;
 # pdo_sqlite), else the backup API (SQLite3::backup, PHP 7.4+, sqlite3), and prints which. Without
 # $2 it only prints the method it would use. Exits 3 when neither is there, 4 when the copy
 # fails, 5 when the check fails; the reason goes to stderr. DEPLOY_TEST_SQLITE (tests only) acts as
@@ -5528,13 +5529,13 @@ sqlite_copy() {
         } else {
             $version = "";
         }
-        if ($pdo && version_compare($version, "3.27.0", ">=")) {
+        if ($pdo && version_compare($version, "3.28.0", ">=")) {
             $method = "VACUUM INTO";
         } elseif ($api) {
             $method = "backup API";
         } else {
             $missing = [];
-            $missing[] = $pdo ? "SQLite $version is older than 3.27" : "no pdo_sqlite";
+            $missing[] = $pdo ? "SQLite $version is older than 3.28" : "no pdo_sqlite";
             $missing[] = $sqlite3 ? "PHP older than 7.4 has no SQLite3::backup()" : "no sqlite3";
             fwrite(STDERR, implode(", ", $missing) . "\n");
             exit(3);
@@ -5546,7 +5547,10 @@ sqlite_copy() {
         try {
             if ($method === "VACUUM INTO") {
                 $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 30];
-                $source = new PDO("sqlite:" . $argv[1], null, null, $options);
+                $flags = class_exists("Pdo\\Sqlite")
+                    ? [Pdo\Sqlite::ATTR_OPEN_FLAGS => Pdo\Sqlite::OPEN_READONLY]
+                    : [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY];
+                $source = new PDO("sqlite:" . $argv[1], null, null, $options + $flags);
                 $source->prepare("VACUUM INTO ?")->execute([$argv[2]]);
             } else {
                 $source = new SQLite3($argv[1], SQLITE3_OPEN_READONLY);
@@ -5561,7 +5565,13 @@ sqlite_copy() {
             }
             $source = null;
         } catch (Exception $e) {
-            fwrite(STDERR, $e->getMessage() . "\n");
+            $reason = $e->getMessage();
+            // Header byte 18 is 2 in WAL mode; a read-only open then needs the -shm file.
+            if (@file_get_contents($argv[1], false, null, 18, 1) === "\x02" && !file_exists($argv[1] . "-shm")) {
+                $reason = "it is in WAL mode and has no -shm file, and SQLite cannot make one for a read-only open"
+                    . " in a folder this user cannot write to: $reason";
+            }
+            fwrite(STDERR, $reason . "\n");
             exit(4);
         }
         try {
@@ -5607,7 +5617,7 @@ copy_sqlite_path() {
     fi
     case "$status" in
         0) ;;
-        3) fail "$path cannot be copied safely with $PHP_BIN (${reason:-no reason given}); the slot's $path is unchanged. VACUUM INTO needs SQLite 3.27+ and pdo_sqlite, the backup API needs PHP 7.4+ and sqlite3" ;;
+        3) fail "$path cannot be copied safely with $PHP_BIN (${reason:-no reason given}); the slot's $path is unchanged. VACUUM INTO needs SQLite 3.28+ and pdo_sqlite, the backup API needs PHP 7.4+ and sqlite3" ;;
         4) fail "SQLite could not copy $path (${reason:-no reason given}); the slot's $path is unchanged. Check production's file with PRAGMA integrity_check" ;;
         5) fail "the copy of $path failed PRAGMA integrity_check (${reason:-no reason given}); the slot's $path is unchanged. Check production's file the same way" ;;
         *) fail "could not copy $path with SQLite through $PHP_BIN (exit $status${reason:+: $reason}); the slot's $path is unchanged" ;;

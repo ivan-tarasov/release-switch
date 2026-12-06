@@ -969,11 +969,14 @@ that folder are kept; the list names them. When a run is stopped while a folder 
 slot's old folder is put back.
 
 A path that is a SQLite database (a file that starts with the SQLite header) is copied with SQLite
-itself, not `cp`, through PHP (`PHP_BIN`) into a temp file: `VACUUM INTO` when PHP's SQLite is 3.27
+itself, not `cp`, through PHP (`PHP_BIN`) into a temp file: `VACUUM INTO` when PHP's SQLite is 3.28
 or newer and `pdo_sqlite` is there, else the online backup API, `SQLite3::backup()` (PHP 7.4+, the
 `sqlite3` extension). Then `PRAGMA integrity_check` runs on the copy, and a rename puts it in place.
 So the copy is safe while production writes to it, and it has the rows still in production's `-wal`
-file. Production's `-wal` and `-shm` are not copied, and the slot's old ones are removed. The list
+file. Production's database is opened read-only: its file and its `-wal` file are never changed.
+A database in WAL mode needs its `-shm` file for that; when it has none, SQLite makes one, and in a
+folder the user cannot write to the copy stops with that reason. Production's `-wal` and `-shm` are
+not copied, and the slot's old ones are removed. The list
 and the output say which paths are copied as SQLite, and with which method. When neither method is
 there, it stops with the reason (the SQLite version, the missing extension). When the copy or the
 check fails or runs past `STEP_TIMEOUT`, it stops with an error too. Either way the slot's file
@@ -1102,8 +1105,9 @@ To undo a migration, roll back and load the dump of the release that ran it:
 `gunzip < shared/backups/<release>.sql.gz | mysql <database>`.
 
 For a SQLite database, this `backup()` makes the copy with SQLite itself, so it is safe while the
-site writes, checks it, and keeps the last 5. It uses `VACUUM INTO` (SQLite 3.27+, `pdo_sqlite`),
-else `SQLite3::backup()` (PHP 7.4+, `sqlite3`):
+site writes, checks it, and keeps the last 5. It opens the database read-only, so the backup never
+changes it. It uses `VACUUM INTO` (SQLite 3.28+, `pdo_sqlite`), else `SQLite3::backup()` (PHP 7.4+,
+`sqlite3`):
 
 ```bash
 backup() {
@@ -1113,14 +1117,17 @@ backup() {
     rm -f "$dir/$RELEASE_NAME.sqlite"
     "$PHP_BIN" -r '
         $old = !extension_loaded("pdo_sqlite") || version_compare(
-            (new PDO("sqlite::memory:"))->query("SELECT sqlite_version()")->fetchColumn(), "3.27", "<");
+            (new PDO("sqlite::memory:"))->query("SELECT sqlite_version()")->fetchColumn(), "3.28", "<");
         if ($old) {
             $source = new SQLite3($argv[1], SQLITE3_OPEN_READONLY);
             $source->busyTimeout(30000);
             $source->backup($copy = new SQLite3($argv[2])) or exit(1);
             $check = $copy->querySingle("PRAGMA integrity_check");
         } else {
-            (new PDO("sqlite:" . $argv[1]))->prepare("VACUUM INTO ?")->execute([$argv[2]]);
+            $flags = class_exists("Pdo\\Sqlite")
+                ? [Pdo\Sqlite::ATTR_OPEN_FLAGS => Pdo\Sqlite::OPEN_READONLY]
+                : [PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY];
+            (new PDO("sqlite:" . $argv[1], null, null, $flags))->prepare("VACUUM INTO ?")->execute([$argv[2]]);
             $check = (new PDO("sqlite:" . $argv[2]))->query("PRAGMA integrity_check")->fetchColumn();
         }
         exit($check === "ok" ? 0 : 1);

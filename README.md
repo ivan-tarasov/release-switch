@@ -757,6 +757,9 @@ value and what is allowed:
 - An upper-case name that is not a setting fails, with the closest setting:
   `CHECK_ULR in projects/example.env is not a setting; did you mean CHECK_URL?`. Env vars the shell
   already had, like `PATH` or `HOME`, are not checked.
+- A name of the engine (`LOCK_DIR`, `RUN_TMP`, `PROJECT`, ...) or of an engine function fails before
+  anything is written or removed: `projects/example.env sets names of the engine: LOCK_DIR`. Only
+  the settings above are engine names a project file may set.
 - `CHECK_VERSION` must be `1` or `0`, and `NOTIFY_ON` `problems` or `all`.
 - `CHECK_URL` and `NOTIFY_URL` must start with `http://` or `https://`.
 - `DISPLAY_TZ` must be a time zone PHP knows, like `America/Toronto` or `UTC`.
@@ -1142,8 +1145,12 @@ To load one back, with the site down and its `-wal` and `-shm` files removed:
 
 Names of the engine are reserved. `deploy.conf` may read engine variables, but a function with the
 name of an engine function (`fail`, `say`, `prune`, ...) or a top-level change to an engine
-variable (`KEEP_RELEASES`, `DEPLOY_BASE`, ...) stops the deploy before any step, with the names
-to change. `SHARED`, `COPY_FROM_LIVE` and `CLEAR_PATHS` are the only engine variables it sets.
+variable (`KEEP_RELEASES`, `DEPLOY_BASE`, `TAG`, ...) stops the deploy before any step, with the
+names to change. `cache`, `copy-from` and `check --setup` refuse it the same way, and a rollback
+skips its `after_rollback`, whatever the variable: one the engine only sets later in a deploy
+counts too. `SHARED`, `COPY_FROM_LIVE` and `CLEAR_PATHS` are the only engine
+variables it sets. The engine's variables are every upper-case name the `deploy` file assigns, read
+from the file itself on each run; `IFS`, `LC_ALL` and `TZ` stay free.
 
 The steps can use `DEPLOY_BASE`, `RELEASE_DIR`, `RELEASE_NAME`, `PHP_BIN`, `COMPOSER_BIN`,
 `DEPLOY_SLOT` and `DEPLOY_HOST`, and these details of the run (also in `NOTIFY_CMD`). They are empty

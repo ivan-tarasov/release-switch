@@ -81,6 +81,10 @@ NOTIFY_FAILED=0
 # The engine's functions, set in main. deploy.conf may not define any of them.
 ENGINE_FUNCS=""
 
+# The engine's variables, " A B ... ", set in main by engine_vars. Neither a project file nor
+# deploy.conf may change them.
+ENGINE_VARS=""
+
 # 1 with --yes or -y: rollback, down, cache, prune and deploy --force do not ask.
 YES=0
 
@@ -454,7 +458,7 @@ closest_setting() {
 # Fails on an upper-case name the file sets that is not a setting, like CHECK_ULR: names with a
 # lower-case letter are free for the file's own use.
 load_project() {
-    local name kept_names=() kept_values=() i known closest
+    local name kept_names=() kept_values=() i known closest clashes
     PROJECT="${1%%@*}"
     DEPLOY_SLOT=""
 
@@ -474,6 +478,10 @@ load_project() {
     done
 
     known=" ${SETTINGS[*]} $(compgen -v | tr '\n' ' ')"
+
+    clashes="$(conf_clashes "$PROJECTS_DIR/$PROJECT.env" project)"
+    [ -z "$clashes" ] || fail "$PROJECTS_DIR/$PROJECT.env sets names of the engine: ${clashes% }" \
+        "rename them; for a name of your own, use a lower-case letter, like my_host (see README, Settings)"
 
     # shellcheck source=/dev/null
     . "$PROJECTS_DIR/$PROJECT.env"
@@ -1530,20 +1538,71 @@ require_check_url() {
     [ -n "$CHECK_URL" ] || fail "set CHECK_URL in $PROJECTS_DIR/<project>.env"
 }
 
-# Prints the engine names deploy.conf $1 takes: the functions it defines and the engine variables
-# it changes. Loads it in a subshell, so nothing reaches the engine.
+# Prints " A B ... ": every upper-case name this file assigns (NAME=, NAME+=, read NAME), so a
+# new engine variable is on the list without a change here. IFS, LC_ALL and TZ are only set for
+# one command and stay free. One awk per run.
+engine_vars() {
+    LC_ALL=C awk '
+        /^[ \t]*#/ { next }
+        {
+            line = $0
+            while (match(line, /(^|[^A-Za-z0-9_$])[A-Z_][A-Z0-9_]*[+]?=/)) {
+                name = substr(line, RSTART, RLENGTH)
+                line = substr(line, RSTART + RLENGTH)
+                sub(/^[^A-Z_]/, "", name)
+                sub(/[+]?=$/, "", name)
+                seen[name] = 1
+            }
+            line = $0
+            if (match(line, /(^|[^A-Za-z0-9_])read( +-[A-Za-z0-9]+)*/)) {
+                line = substr(line, RSTART + RLENGTH)
+                while (match(line, /^ +[A-Z_][A-Z0-9_]*/)) {
+                    name = substr(line, RSTART, RLENGTH)
+                    line = substr(line, RSTART + RLENGTH)
+                    sub(/^ +/, "", name)
+                    seen[name] = 1
+                }
+            }
+        }
+        END {
+            for (name in seen) {
+                if (name !~ /^(_|IFS|LC_ALL|TZ)$/) printf " %s", name
+            }
+            printf " "
+        }
+    ' "$ENGINE_DIR/${BASH_SOURCE[0]##*/}"
+}
+
+# Prints the engine names file $1 takes: the functions it defines and the engine variables it
+# changes. $1 is deploy.conf, or a project file with $2 "project": a project file may set the
+# SETTINGS and names with a lower-case letter, deploy.conf only SHARED, COPY_FROM_LIVE and
+# CLEAR_PATHS. Every name in ENGINE_VARS counts, whatever the command. Loads $1 in a subshell, so
+# nothing reaches the engine.
 conf_clashes() (
     set +eu
     conf_list=" "
     conf_values=()
     conf_value=""
 
-    for conf_name in "${SETTINGS[@]}"; do
-        conf_list="$conf_list$conf_name "
-    done
-    for conf_name in $(compgen -v); do
-        case "$START_VARS$conf_list" in *" $conf_name "*) continue ;; esac
-        case "$conf_name" in conf_* | SHARED | COPY_FROM_LIVE | CLEAR_PATHS | BASH_REMATCH | PIPESTATUS) continue ;; esac
+    if [ "${2:-}" = project ]; then
+        conf_free=" ${SETTINGS[*]} "
+    else
+        conf_free=" SHARED COPY_FROM_LIVE CLEAR_PATHS "
+        conf_list=" ${SETTINGS[*]} "
+    fi
+    for conf_name in $ENGINE_VARS $(compgen -v); do
+        case "$conf_list$conf_free" in *" $conf_name "*) continue ;; esac
+        case "$conf_name" in conf_* | BASH_REMATCH | PIPESTATUS) continue ;; esac
+        # Other names set now: the shell's own are free, and in a project file lower-case ones.
+        case "$ENGINE_VARS" in
+            *" $conf_name "*) ;;
+            *)
+                case "$START_VARS" in *" $conf_name "*) continue ;; esac
+                if [ "${2:-}" = project ] && [[ "$conf_name" == *[[:lower:]]* ]]; then
+                    continue
+                fi
+                ;;
+        esac
         conf_list="$conf_list$conf_name "
     done
 
@@ -5689,7 +5748,7 @@ copy_from_folder() {
 # production is followed, so the slot gets files of its own and never a link to production's.
 copy_from() {
     local source="" yes=0 arg conf conf_label shared_text path listed=() wanted=() paths=() from to old size method err
-    local link file
+    local link file clashes
 
     for arg in "$@"; do
         case "$arg" in
@@ -5725,6 +5784,10 @@ copy_from() {
     else
         fail "no live deploy.conf in $PROJECT or $source to read SHARED from"
     fi
+
+    clashes="$(conf_clashes "$conf")"
+    [ -z "$clashes" ] \
+        || fail "deploy.conf of $conf_label uses names of the engine: ${clashes% }; rename them (see README, deploy.conf)"
 
     # Only SHARED is needed, so the steps are not loaded into this shell.
     # shellcheck source=/dev/null
@@ -6843,6 +6906,7 @@ main() {
     fi
 
     ENGINE_FUNCS="$(compgen -A function)"
+    ENGINE_VARS="$(engine_vars)"
     trap on_exit EXIT
     RUN_TMP="$(run_tmp)"
     git_fail_fast

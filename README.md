@@ -1150,7 +1150,8 @@ names to change. `cache`, `copy-from` and `check --setup` refuse it the same way
 skips its `after_rollback`, whatever the variable: one the engine only sets later in a deploy
 counts too. `SHARED`, `COPY_FROM_LIVE` and `CLEAR_PATHS` are the only engine
 variables it sets. The engine's variables are every upper-case name the `deploy` file assigns, read
-from the file itself on each run; `IFS`, `LC_ALL` and `TZ` stay free.
+from the file itself on each run; `IFS`, `LC_ALL`, `TZ` and the git and gh names (`GIT_*`, `GH_*`,
+like `GIT_SSH_COMMAND`) stay free, in `deploy.conf` and in a project file.
 
 The steps can use `DEPLOY_BASE`, `RELEASE_DIR`, `RELEASE_NAME`, `PHP_BIN`, `COMPOSER_BIN`,
 `DEPLOY_SLOT` and `DEPLOY_HOST`, and these details of the run (also in `NOTIFY_CMD`). They are empty

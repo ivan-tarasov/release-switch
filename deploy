@@ -1540,7 +1540,8 @@ require_check_url() {
 
 # Prints " A B ... ": every upper-case name this file assigns (NAME=, NAME+=, read NAME), so a
 # new engine variable is on the list without a change here. IFS, LC_ALL and TZ are only set for
-# one command and stay free. One awk per run.
+# one command, and GIT_* and GH_* are env for git and gh that a project file may set (like its own
+# GIT_SSH_COMMAND); none holds a path on_exit removes, so they stay free. One awk per run.
 engine_vars() {
     LC_ALL=C awk '
         /^[ \t]*#/ { next }
@@ -1566,7 +1567,7 @@ engine_vars() {
         }
         END {
             for (name in seen) {
-                if (name !~ /^(_|IFS|LC_ALL|TZ)$/) printf " %s", name
+                if (name !~ /^(_|IFS|LC_ALL|TZ)$/ && name !~ /^(GIT|GH)_/) printf " %s", name
             }
             printf " "
         }
@@ -1592,7 +1593,8 @@ conf_clashes() (
     fi
     for conf_name in $ENGINE_VARS $(compgen -v); do
         case "$conf_list$conf_free" in *" $conf_name "*) continue ;; esac
-        case "$conf_name" in conf_* | BASH_REMATCH | PIPESTATUS) continue ;; esac
+        # GIT_* and GH_* are free, also once git_fail_fast has set them (see engine_vars).
+        case "$conf_name" in conf_* | GIT_* | GH_* | BASH_REMATCH | PIPESTATUS) continue ;; esac
         # Other names set now: the shell's own are free, and in a project file lower-case ones.
         case "$ENGINE_VARS" in
             *" $conf_name "*) ;;

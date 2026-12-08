@@ -3421,7 +3421,15 @@ rm -rf "$tmp" "$WORK/keep" "$WORK/prod.conf" "$WORK/slot.conf"
 [ "$(slot_live)" = "$slot_before" ] || fail "an engine variable changed the slot's live release"
 [ ! -e "$BASE/.deploy.lock" ] && [ ! -e "$SLOT/.deploy.lock" ] || fail "an engine variable left a lock behind"
 [ "$(find "$SLOT/shared" -type f -exec cksum {} + | sort)" = "$slot_files" ] || fail "an engine variable changed the slot's data"
-check "an engine variable in a project file or deploy.conf stops deploy, status, check, cache, copy-from and slot commands with its name; nothing is removed"
+# git's env names stay free in a project file: a deploy with them works.
+cp "$WORK/projects/fixture.env" "$WORK/fixture.env.keep"
+printf 'GIT_SSH_COMMAND="ssh -o BatchMode=yes"\nGIT_HTTP_LOW_SPEED_TIME=60\n' >> "$WORK/projects/fixture.env"
+next_second
+deploy fixture --force > "$WORK/clash.log" 2>&1 \
+    || fail "a project file with GIT_SSH_COMMAND and GIT_HTTP_LOW_SPEED_TIME failed: $(cat "$WORK/clash.log")"
+[ "$(live_release)" != "$before" ] || fail "a project file with GIT_SSH_COMMAND did not deploy"
+mv "$WORK/fixture.env.keep" "$WORK/projects/fixture.env"
+check "an engine variable in a project file or deploy.conf stops deploy, status, check, cache, copy-from and slot commands with its name; nothing is removed; GIT_* names are fine"
 
 step "copy-from asks on a terminal"
 # Types keys $2 into the terminal once text $1 shows in log $LOG one more time than in the pairs

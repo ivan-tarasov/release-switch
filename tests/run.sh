@@ -3348,6 +3348,89 @@ diff -r "$BASE/shared/data" "$SLOT/shared/data" > /dev/null || fail "copy-from s
 printf 'slot data\n' > "$SLOT/shared/data/note.txt"
 check "copy-from stopped in the swap put the slot's old data/ back; stopped after it, it removed the old folder; no temp folder or lock stayed"
 
+step "A project file or deploy.conf that sets an engine variable stops under every command; nothing is removed"
+mkdir -p "$WORK/keep"
+printf 'keep\n' > "$WORK/keep/file"
+before="$(live_release)"
+slot_before="$(slot_live)"
+slot_files="$(find "$SLOT/shared" -type f -exec cksum {} + | sort)"
+# Each engine variable holds a folder on_exit would remove.
+for name in LOCK_DIR RUN_TMP COPY_TMP COPY_OLD PROJECT; do
+    { cat "$WORK/projects/fixture.env" && printf '%s="%s"\n' "$name" "$WORK/keep"; } > "$WORK/projects/clash.env"
+    for args in "clash" "clash status" "clash check" "clash@s1 status" "clash@s1 copy-from clash --yes"; do
+        # shellcheck disable=SC2086 # One argument per word.
+        if deploy $args > "$WORK/clash.log" 2>&1; then
+            fail "deploy $args ran with $name in the project file"
+        fi
+        grep -qF "$WORK/projects/clash.env sets names of the engine: $name" "$WORK/clash.log" \
+            || fail "deploy $args with $name in the project file: $(cat "$WORK/clash.log")"
+        [ -f "$WORK/keep/file" ] || fail "deploy $args with $name in the project file removed its folder"
+    done
+done
+rm -f "$WORK/projects/clash.env"
+
+# deploy.conf of the live releases: TAG is set late in a deploy, so it used to pass other commands.
+prod_conf="$BASE/releases/$before/deploy.conf"
+slot_conf="$SLOT/releases/$slot_before/deploy.conf"
+cp "$prod_conf" "$WORK/prod.conf"
+cp "$slot_conf" "$WORK/slot.conf"
+for line in "TAG=v0" "COPY_TMP=\"$WORK/keep\""; do
+    name="${line%%=*}"
+    printf '%s\n' "$line" >> "$prod_conf"
+    printf '%s\n' "$line" >> "$slot_conf"
+    for args in "fixture cache --yes" "fixture@s1 cache" "fixture@s1 copy-from fixture --yes"; do
+        # shellcheck disable=SC2086 # One argument per word.
+        if deploy $args > "$WORK/clash.log" 2>&1; then
+            fail "deploy $args ran with $name in deploy.conf"
+        fi
+        grep -q "uses names of the engine: $name; rename them" "$WORK/clash.log" \
+            || fail "deploy $args with $name in deploy.conf: $(cat "$WORK/clash.log")"
+        if grep -q "Running cache" "$WORK/clash.log"; then
+            fail "deploy $args ran a step with $name in deploy.conf"
+        fi
+        [ -f "$WORK/keep/file" ] || fail "deploy $args with $name in deploy.conf removed its folder"
+    done
+    cp "$WORK/prod.conf" "$prod_conf"
+    cp "$WORK/slot.conf" "$slot_conf"
+done
+
+# deploy.conf of a branch: a deploy and check --setup.
+tmp="$WORK/clash"
+rm -rf "$tmp"
+git clone --quiet --branch develop "$REPO" "$tmp"
+git -C "$tmp" checkout --quiet -B engine-var
+printf '%s\n' "TAG=v0" >> "$tmp/deploy.conf"
+git -C "$tmp" -c user.name=test -c user.email=test@example.com commit --quiet -am "TAG in deploy.conf"
+git -C "$tmp" push --quiet --force origin engine-var
+next_second
+if deploy fixture --ref engine-var > "$WORK/clash.log" 2>&1; then
+    fail "a deploy.conf with TAG deployed"
+fi
+grep -q "deploy.conf uses names of the engine: TAG; rename them" "$WORK/clash.log" \
+    || fail "no clear message for TAG in a deploy: $(cat "$WORK/clash.log")"
+code=0
+run env DEPLOY_BRANCH=engine-var NOTIFY_CMD= NOTIFY_URL= "$ROOT/deploy" fixture check --setup > "$WORK/clash.log" 2>&1 \
+    || code=$?
+[ "$code" = 1 ] || fail "check --setup with TAG in deploy.conf exited with $code: $(cat "$WORK/clash.log")"
+grep -qF "FAIL  fixture: deploy.conf: uses names of the engine: TAG; rename them" "$WORK/clash.log" \
+    || fail "check --setup does not report TAG in deploy.conf: $(cat "$WORK/clash.log")"
+git -C "$tmp" push --quiet origin :engine-var
+rm -rf "$tmp" "$WORK/keep" "$WORK/prod.conf" "$WORK/slot.conf"
+
+[ "$(live_release)" = "$before" ] || fail "an engine variable changed the live release"
+[ "$(slot_live)" = "$slot_before" ] || fail "an engine variable changed the slot's live release"
+[ ! -e "$BASE/.deploy.lock" ] && [ ! -e "$SLOT/.deploy.lock" ] || fail "an engine variable left a lock behind"
+[ "$(find "$SLOT/shared" -type f -exec cksum {} + | sort)" = "$slot_files" ] || fail "an engine variable changed the slot's data"
+# git's env names stay free in a project file: a deploy with them works.
+cp "$WORK/projects/fixture.env" "$WORK/fixture.env.keep"
+printf 'GIT_SSH_COMMAND="ssh -o BatchMode=yes"\nGIT_HTTP_LOW_SPEED_TIME=60\n' >> "$WORK/projects/fixture.env"
+next_second
+deploy fixture --force > "$WORK/clash.log" 2>&1 \
+    || fail "a project file with GIT_SSH_COMMAND and GIT_HTTP_LOW_SPEED_TIME failed: $(cat "$WORK/clash.log")"
+[ "$(live_release)" != "$before" ] || fail "a project file with GIT_SSH_COMMAND did not deploy"
+mv "$WORK/fixture.env.keep" "$WORK/projects/fixture.env"
+check "an engine variable in a project file or deploy.conf stops deploy, status, check, cache, copy-from and slot commands with its name; nothing is removed; GIT_* names are fine"
+
 step "copy-from asks on a terminal"
 # Types keys $2 into the terminal once text $1 shows in log $LOG one more time than in the pairs
 # before it, for each pair; waits 30 seconds at most for each text. Stops once the command has

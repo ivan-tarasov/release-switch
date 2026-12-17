@@ -6668,6 +6668,12 @@ usage_fail() {
     fail "usage: $(usage_line "$1" "${2:-}")" "${3:-}"
 }
 
+# Refuses argument $1 of check, with its forms as the hint.
+check_args() {
+    fail "unknown option for check: $1" \
+        "deploy ${PROJECT:-<project>} check, deploy ${PROJECT:-<project>} check --setup or deploy check --all"
+}
+
 is_command() {
     is_one_of "$1" "${COMMANDS[@]}"
 }
@@ -6969,6 +6975,7 @@ main() {
     fi
 
     if [ "${1:-}" = check ] && [ "${2:-}" = --all ]; then
+        [ $# -eq 2 ] || check_args "$3"
         report "check --all" check_all
         exit 0
     fi
@@ -7061,11 +7068,15 @@ main() {
             report "${PROJECT:+$PROJECT · }diff" show_diff "$@"
             ;;
         check)
-            if [ "${2:-}" = --setup ]; then
-                report "${PROJECT:+$PROJECT · }check --setup" check_setup
-            else
-                report "${PROJECT:+$PROJECT · }check" check
-            fi
+            case "${2:-}" in
+                "") report "${PROJECT:+$PROJECT · }check" check ;;
+                --setup)
+                    [ $# -eq 2 ] || check_args "$3"
+                    report "${PROJECT:+$PROJECT · }check --setup" check_setup
+                    ;;
+                --all) fail "check --all checks every project; leave out the project name" "deploy check --all" ;;
+                *) check_args "$2" ;;
+            esac
             ;;
         log)
             resolve_base --read

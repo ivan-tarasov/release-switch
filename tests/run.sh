@@ -4546,6 +4546,14 @@ STAGING_URL='' CHECK_URL=localhost/app \
     usage_error "CHECK_URL must start with http:// or https://, not 'localhost/app'" deploy fixture@s1 status
 usage_error "usage: deploy [project] log [count]" deploy fixture log ten
 usage_error "usage: deploy self log [count]" deploy self log ten
+usage_error "unknown option for check: --bogus" deploy fixture check --bogus
+usage_error "unknown option for check: --bogus" deploy fixture check --setup --bogus
+usage_error "unknown option for check: --bogus" deploy check --all --bogus
+usage_error "check --all checks every project; leave out the project name" deploy fixture check --all
+code=0
+deploy fixture check --all > /dev/null 2> "$WORK/usage.err" || code=$?
+[ "$code" = 1 ] || fail "fixture check --all exited with $code, not 1 like other usage errors"
+grep -qF "deploy check --all" "$WORK/usage.err" || fail "no hint for fixture check --all"
 for name in rollback cache init path; do
     usage="$(deploy help "$name" | sed -n '1s/^Usage: //p')"
     case "$name" in

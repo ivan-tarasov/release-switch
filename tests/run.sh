@@ -1315,6 +1315,29 @@ NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null
 [ "$(wc -l < "$ALERTS" | tr -d ' ')" = 2 ] || fail "a healthy check sent another alert"
 check "one alert for a failing check, one when it is ok again, none while nothing changes"
 
+step "A check alert that cannot be sent is sent on the next run"
+: > "$ALERTS"
+if CHECK_URL="http://127.0.0.1:$PORT/missing" NOTIFY_CMD="exit 3" deploy fixture check > /dev/null 2>&1; then
+    fail "check passed with a 404"
+fi
+[ ! -e "$BASE/.check-failed" ] || fail "check kept the alert state of an alert it could not send"
+if CHECK_URL="http://127.0.0.1:$PORT/missing" NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null 2>&1; then
+    fail "check passed with a 404"
+fi
+[ "$(grep -c "^check|fixture: check failed: site: .* answered 404" "$ALERTS")" = 1 ] || fail "check did not send the failed alert again"
+NOTIFY_CMD="exit 3" deploy fixture check > /dev/null 2>&1 || fail "check failed on a healthy site"
+[ -e "$BASE/.check-failed" ] || fail "check dropped the alert state of an ok alert it could not send"
+NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null || fail "check failed on a healthy site"
+grep -q "^check|fixture: check ok again$" "$ALERTS" || fail "check did not send the ok alert again"
+[ ! -e "$BASE/.check-failed" ] || fail "check kept the failure state after it was ok"
+# A problem whose alert was never sent gets no "ok again".
+if CHECK_URL="http://127.0.0.1:$PORT/missing" NOTIFY_CMD="exit 3" deploy fixture check > /dev/null 2>&1; then
+    fail "check passed with a 404"
+fi
+NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null || fail "check failed on a healthy site"
+[ "$(wc -l < "$ALERTS" | tr -d ' ')" = 2 ] || fail "check sent an ok alert for a problem it never alerted"
+check "a check alert that cannot be sent keeps the old state and is sent on the next run"
+
 step "Check skips the site and health() while a deploy runs"
 : > "$ALERTS"
 if CHECK_URL="http://127.0.0.1:$PORT/missing" NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null 2>&1; then

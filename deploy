@@ -4873,14 +4873,19 @@ check_notify() {
         last="$(cat "$state" 2>/dev/null || true)"
     fi
 
+    # The state changes only once the alert is sent, so a failed one is sent again on the next run.
+    NOTIFY_FAILED=0
+
     if [ "$CHECK_FAILED" -eq 1 ]; then
         if [ "$last" != "${CHECK_KEYS%$'\n'}" ]; then
             notify check "check failed: $CHECK_PROBLEMS" problem "$(current_release)"
+            [ "$NOTIFY_FAILED" -eq 0 ] || return 0
             printf '%s' "$CHECK_KEYS" 2>/dev/null > "$state" || warn "could not write $state"
             [ "$state" = "$spare" ] || rm -f "$spare" 2>/dev/null || true
         fi
     elif [ -f "$state" ] || [ -f "$spare" ]; then
         notify check "check ok again" ok "$(current_release)"
+        [ "$NOTIFY_FAILED" -eq 0 ] || return 0
         rm -f "$state" "$spare" 2>/dev/null || true
     fi
 }

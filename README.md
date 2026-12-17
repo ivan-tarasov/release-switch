@@ -795,7 +795,8 @@ deletes itself too. A staging slot calls its own slot URL. A missing folder, an 
 
 With `NOTIFY_URL` or `NOTIFY_CMD` set, the engine sends an alert when a deploy or rollback fails,
 when a rollback runs, and when the result of `check` changes (once when it fails, once when it is
-ok again, so a cron check does not repeat itself). An alert that cannot be sent only warns.
+ok again, so a cron check does not repeat itself). An alert that cannot be sent only warns; a
+`check` alert that cannot be sent goes out again on the next run.
 The alert goes out even when `deploy.log` cannot be written (a full or read-only disk). A missing
 base folder is a `check` problem too; `check` never makes the folder, and keeps its state in
 `projects/.<project>.check-failed` until the folder is back.

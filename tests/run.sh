@@ -2525,7 +2525,12 @@ fi
 grep -q "^FAIL  second: slots: shared with fixture in $WORK; give each project a parent folder of its own$" "$WORK/owner.log" \
     || fail "check does not report the shared slots: $(cat "$WORK/owner.log")"
 rm -rf "$WORK/projects/second.env" "$WORK/second"
-check "slots get an owner mark, old slots get it on the next deploy, another project's slot commands are refused, check reports the clash"
+# A project file with no STAGING_SERVERS next to a project with slots: check stays silent.
+printf 'DEPLOY_BASE="%s"\n' "$WORK/neighbour" > "$WORK/projects/neighbour.env"
+deploy fixture check > /dev/null 2> "$WORK/owner.err" || fail "check failed next to a project with no STAGING_SERVERS"
+[ ! -s "$WORK/owner.err" ] || fail "check wrote to stderr next to a project with no STAGING_SERVERS: $(cat "$WORK/owner.err")"
+rm "$WORK/projects/neighbour.env"
+check "slots get an owner mark, old slots get it on the next deploy, another project's slot commands are refused, check reports the clash and is silent next to a project with no slots"
 
 step "A current folder that is not a link is refused"
 # Like a web panel making the document root of a new subdomain.

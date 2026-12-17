@@ -4957,7 +4957,7 @@ check_slot_owners() {
         [ "$other" != "$PROJECT" ] || continue
         # shellcheck source=/dev/null
         base="$(unset DEPLOY_BASE STAGING_SERVERS && . "$PROJECTS_DIR/$other.env" > /dev/null 2>&1 \
-            && [[ "${STAGING_SERVERS:-0}" =~ ^[0-9]+$ ]] && [ $((10#$STAGING_SERVERS)) -gt 0 ] \
+            && [[ "${STAGING_SERVERS:-0}" =~ ^[0-9]+$ ]] && [ $((10#${STAGING_SERVERS:-0})) -gt 0 ] \
             && printf '%s' "${DEPLOY_BASE:-}")" || continue
         [ -z "$base" ] || [ "$(parent_folder "$base")" != "$parent" ] || clash+="$other "
     done

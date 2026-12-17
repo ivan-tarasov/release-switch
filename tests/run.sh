@@ -1315,6 +1315,29 @@ NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null
 [ "$(wc -l < "$ALERTS" | tr -d ' ')" = 2 ] || fail "a healthy check sent another alert"
 check "one alert for a failing check, one when it is ok again, none while nothing changes"
 
+step "A check alert that cannot be sent is sent on the next run"
+: > "$ALERTS"
+if CHECK_URL="http://127.0.0.1:$PORT/missing" NOTIFY_CMD="exit 3" deploy fixture check > /dev/null 2>&1; then
+    fail "check passed with a 404"
+fi
+[ ! -e "$BASE/.check-failed" ] || fail "check kept the alert state of an alert it could not send"
+if CHECK_URL="http://127.0.0.1:$PORT/missing" NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null 2>&1; then
+    fail "check passed with a 404"
+fi
+[ "$(grep -c "^check|fixture: check failed: site: .* answered 404" "$ALERTS")" = 1 ] || fail "check did not send the failed alert again"
+NOTIFY_CMD="exit 3" deploy fixture check > /dev/null 2>&1 || fail "check failed on a healthy site"
+[ -e "$BASE/.check-failed" ] || fail "check dropped the alert state of an ok alert it could not send"
+NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null || fail "check failed on a healthy site"
+grep -q "^check|fixture: check ok again$" "$ALERTS" || fail "check did not send the ok alert again"
+[ ! -e "$BASE/.check-failed" ] || fail "check kept the failure state after it was ok"
+# A problem whose alert was never sent gets no "ok again".
+if CHECK_URL="http://127.0.0.1:$PORT/missing" NOTIFY_CMD="exit 3" deploy fixture check > /dev/null 2>&1; then
+    fail "check passed with a 404"
+fi
+NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null || fail "check failed on a healthy site"
+[ "$(wc -l < "$ALERTS" | tr -d ' ')" = 2 ] || fail "check sent an ok alert for a problem it never alerted"
+check "a check alert that cannot be sent keeps the old state and is sent on the next run"
+
 step "Check skips the site and health() while a deploy runs"
 : > "$ALERTS"
 if CHECK_URL="http://127.0.0.1:$PORT/missing" NOTIFY_CMD="$alert_cmd" deploy fixture check > /dev/null 2>&1; then
@@ -2525,7 +2548,12 @@ fi
 grep -q "^FAIL  second: slots: shared with fixture in $WORK; give each project a parent folder of its own$" "$WORK/owner.log" \
     || fail "check does not report the shared slots: $(cat "$WORK/owner.log")"
 rm -rf "$WORK/projects/second.env" "$WORK/second"
-check "slots get an owner mark, old slots get it on the next deploy, another project's slot commands are refused, check reports the clash"
+# A project file with no STAGING_SERVERS next to a project with slots: check stays silent.
+printf 'DEPLOY_BASE="%s"\n' "$WORK/neighbour" > "$WORK/projects/neighbour.env"
+deploy fixture check > /dev/null 2> "$WORK/owner.err" || fail "check failed next to a project with no STAGING_SERVERS"
+[ ! -s "$WORK/owner.err" ] || fail "check wrote to stderr next to a project with no STAGING_SERVERS: $(cat "$WORK/owner.err")"
+rm "$WORK/projects/neighbour.env"
+check "slots get an owner mark, old slots get it on the next deploy, another project's slot commands are refused, check reports the clash and is silent next to a project with no slots"
 
 step "A current folder that is not a link is refused"
 # Like a web panel making the document root of a new subdomain.
@@ -4518,6 +4546,14 @@ STAGING_URL='' CHECK_URL=localhost/app \
     usage_error "CHECK_URL must start with http:// or https://, not 'localhost/app'" deploy fixture@s1 status
 usage_error "usage: deploy [project] log [count]" deploy fixture log ten
 usage_error "usage: deploy self log [count]" deploy self log ten
+usage_error "unknown option for check: --bogus" deploy fixture check --bogus
+usage_error "unknown option for check: --bogus" deploy fixture check --setup --bogus
+usage_error "unknown option for check: --bogus" deploy check --all --bogus
+usage_error "check --all checks every project; leave out the project name" deploy fixture check --all
+code=0
+deploy fixture check --all > /dev/null 2> "$WORK/usage.err" || code=$?
+[ "$code" = 1 ] || fail "fixture check --all exited with $code, not 1 like other usage errors"
+grep -qF "deploy check --all" "$WORK/usage.err" || fail "no hint for fixture check --all"
 for name in rollback cache init path; do
     usage="$(deploy help "$name" | sed -n '1s/^Usage: //p')"
     case "$name" in

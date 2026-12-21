@@ -413,14 +413,49 @@ report() {
     return "$status"
 }
 
-# Project names, from projects/<name>.env.
+# Project names, from projects/<name>.env, in the order they were added. projects/.order keeps that
+# order: a project not in it yet goes last, and one whose file is gone drops out. The file is written
+# only when it changes, and the order still holds for this run when it cannot be written.
 list_projects() {
-    local file
+    local file name names=" " order="$PROJECTS_DIR/.order" known="" listed=" " line
 
     for file in "$PROJECTS_DIR"/*.env; do
         [ -f "$file" ] || continue
-        basename "$file" .env
+        name="${file##*/}"
+        names+="${name%.env} "
     done
+
+    if [ -f "$order" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$names" in
+                *" $line "*)
+                    case "$listed" in
+                        *" $line "*) ;;
+                        *) listed+="$line " ;;
+                    esac
+                    ;;
+            esac
+            known+="$line"$'\n'
+        done < "$order"
+    fi
+
+    for name in $names; do
+        case "$listed" in
+            *" $name "*) ;;
+            *) listed+="$name " ;;
+        esac
+    done
+
+    line=""
+    for name in $listed; do
+        printf '%s\n' "$name"
+        line+="$name"$'\n'
+    done
+
+    if [ "$line" != "$known" ] && [ -w "$PROJECTS_DIR" ]; then
+        { printf '%s' "$line" > "$order.$$" && mv -f "$order.$$" "$order"; } 2> /dev/null \
+            || rm -f "$order.$$" 2> /dev/null || true
+    fi
 }
 
 # True when $1 names a project file, with or without a slot: example or example@s1.

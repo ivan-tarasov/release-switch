@@ -389,7 +389,9 @@ Commands:
 ```
 
 `project` is the name of a file in `projects/` (`projects/example.env` is `example`).
-It can be left out when there is only one. A staging slot is `<project>@sN`, like `example@s1`,
+It can be left out when there is only one. Lists of projects (the menu, `status --all`,
+`check --all`) keep the order the projects were added in: `projects/.order` remembers it, a new
+project file goes last, and a removed one drops out. A staging slot is `<project>@sN`, like `example@s1`,
 and takes the same commands: `deploy example@s1 status`, `deploy path example@s1`.
 
 `deploy <command> --help`, `deploy <command> -h` and `deploy help <command>` show the help of one
@@ -672,7 +674,8 @@ own key, named `<repo>_deploy`, and its own host name in `~/.ssh/config` (see
 3. Add each project (see below), then check with `deploy --help` and `deploy <project> status`.
 
 To update the script: `deploy self-update` (or `git -C ~/release-switch pull`). Files in
-`projects/` other than `example.env.sample` are not tracked, so a pull never touches them.
+`projects/` other than `example.env.sample` (the project files and `.order`) are not tracked, so a pull
+never touches them.
 
 ### Adding a project
 

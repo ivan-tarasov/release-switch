@@ -107,7 +107,7 @@ the engine at once, and lists what is waiting to ship (see [Project menu](#proje
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/menu-dark.svg">
-  <img alt="The project menu: example with v2026.11.5 → v2026.11.6 and 2 commits, its slots s1, s2 and a free s3, the engine, and the detail block of example with its waiting commits" src="docs/images/menu-light.svg">
+  <img alt="The project menu in groups: To deploy with example (v2026.11.5 → v2026.11.6, 2 commits), its slots s1, s2 and a free s3; Problems with the frozen shop; Healthy with blog; then the engine, and the detail block of example with its waiting commits" src="docs/images/menu-light.svg">
 </picture>
 
 `check --setup` finds setup mistakes before the first deploy does: the repo, `deploy.conf`, the
@@ -454,23 +454,31 @@ site again. Cron deploys again once a new commit lands on the branch (see
 ### Project menu
 
 A bare `deploy` on a terminal shows a menu instead of deploying. It reads every project, its staging
-slots and the engine at the same time, then lists what is waiting to ship. Each project's slots hang
-under it as a tree:
+slots and the engine at the same time, then lists the projects in groups by state: **To deploy**
+(something new to ship), **Problems** (a problem, even with something to ship) and **Healthy**
+(nothing to ship, no problem). Empty groups are left out. Inside a group the projects keep the order
+they were added in, so a row moves only when its state changes. Each project's slots hang under it
+as a tree:
 
 ```
 ┌  release-switch v2026.11.32
 │
-◇  Checking 5 projects…
+◇  Checking 6 projects…
 ◆  Pick a project                                   4 to ship · 1 problem
 │        NAME            VERSION                    PENDING          SITE
+│  To deploy
 │  ❯ 1 ● example         v2026.11.4 → v2026.11.5    3 commits        ok
 │    2 ✓ ├ s1            develop                    up to date       ok
 │    3 ● └ s2            PR #51                     2 commits        ok
+│  Problems
 │    4 ✗ other           v2026.11.2                 up to date       ok
 │          ↳ frozen
 │    5 ● ├ s1            feature/search             1 commit         ok
 │    6 ○ └ s2, s3        free
-│    7 ● release-switch  v2026.11.33 → v2026.11.34  run deploy self
+│  Healthy
+│    7 ✓ blog            v2026.11.3                 up to date       ok
+│
+│    8 ● release-switch  v2026.11.33 → v2026.11.34  run deploy self
 │        Recheck projects
 │        Quit
 │
@@ -483,7 +491,7 @@ under it as a tree:
 │  Site      ok · https://example.com/
 │  Releases  5 kept
 │
-│  ↑↓/1-7 pick · Enter open · i details · r refresh · q quit
+│  ↑↓/1-8 pick · Enter open · i details · r refresh · q quit
 ```
 
 Enter opens the action list of the picked row. On a terminal it takes the place of the project
@@ -519,9 +527,11 @@ and with `TERM=dumb`. Dim labels name the columns, and the title counts the rows
 rows with a problem. Problems (frozen, down, lock held, failed releases, a site that does not serve
 the live release) show in red on a line of their own under the row. The columns fit the terminal
 width (`tput cols`, 80 when unknown): when a row is too long, the widest column is cut with `…`, so
-no row wraps. Production names are bold. A slot row shows the branch it follows, or `PR #N`. Free slots share one dim leaf. Projects with
-something to ship come first, each with its slots right under it; up-to-date rows are dimmed. The dim
-`Recheck projects` and `Quit` rows are last.
+no row wraps. Production names are bold. A slot row shows the branch it follows, or `PR #N`. Free slots share one dim leaf. Each project has its slots right under
+it, in its group; up-to-date rows are dimmed. The group labels are dim (Problems in red) and never
+take the cursor or a number. A blank line parts the groups from the engine row, and the dim
+`Recheck projects` and `Quit` rows are last. After `r`, Recheck projects or an action, the cursor
+stays on its project, even when the project moved to another group.
 
 A detail block of 8 lines under the rows shows the facts of the row under the cursor and follows it:
 
@@ -629,7 +639,7 @@ list the same way, with the cursor on the same row and the detail block on or of
 reads the rows again when an action ran. The free slot leaf and the engine list swap the same way. `r` or the `Recheck projects` row reads the rows again, in the same place. `q`, Ctrl-D, the
 `Quit` row or Esc in the project list quit with exit code 0. With `TERM=dumb` both lists are
 numbered: `Pick 1–N, r to refresh, q to quit:` and `Pick 1–N, b to go back, q to quit:`. The
-numbered action list keeps its order, without groups, letters or hints, and the pending commits stay
+numbered project list keeps its group labels. The numbered action list keeps its order, without groups, letters or hints, and the pending commits stay
 in brackets after the label, like `1  Deploy new release (3 commits)`. There the detail block never redraws: after a pick it shows once, as plain lines, above the action list.
 Nothing is drawn in place there: each list prints under the one before. An action that works goes
 back to the numbered project list without Enter too; a failed one still waits for it.

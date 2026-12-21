@@ -3740,6 +3740,35 @@ if command -v script > /dev/null; then
         || { cat "$WORK/menu.rows"; fail "the cursor left the second row after r"; }
     [ "$(live_release)" = "$live" ] || fail "q in the menu deployed"
 
+    # Groups by state, each in added order (broken was added before fixture): To deploy, then
+    # Problems, then a blank line over the engine. Freeze moves fixture to Problems, after broken, and
+    # the cursor goes with it, after the action and after r.
+    printf 'DEPLOY_BASE="%s"\n' "$WORK/broken" > "$WORK/projects/broken.env"
+    printf 'broken\nfixture\n' > "$WORK/projects/.order"
+    on_terminal_expect "$WORK/menu.log" "Pick a project" $'\n' "fixture — production" z "Reason (optional)" $'\n' \
+        "Pick a project" r "Pick a project" q \
+        -- env GIT_PAGER=cat PROJECTS_DIR="$WORK/projects" TERM=xterm NO_COLOR=1 DEPLOY_RAILS=0 "$ROOT/deploy" \
+        || { cat "$WORK/menu.log"; fail "the menu failed on Freeze"; }
+    tr -d '\r' < "$WORK/menu.log" | sed $'s/\033\\[[0-9?;]*[A-Za-z]//g' > "$WORK/menu.plain"
+    # The rows of the first draw without blank lines, problem lines and slots, spaces squeezed.
+    awk '/^ +NAME +VERSION/ { on = 1; next } on && /^ *(── |↑↓)/ { exit } on && !/^ *$/' "$WORK/menu.plain" \
+        | grep -vE "^ +↳ |[├└] " | tr -s ' ' > "$WORK/menu.rows"
+    [[ "$(sed -n '1,4p' "$WORK/menu.rows" | tr '\n' '|')" =~ ^\ To\ deploy\|\ ❯\ 1\ ●\ fixture\ [^|]*\|\ Problems\|\ [0-9]+\ ✗\ broken[^|]*\|$ ]] \
+        || { cat "$WORK/menu.rows"; fail "the first menu has no To deploy and Problems groups in order"; }
+    [[ "$(sed -n 5p "$WORK/menu.rows")" =~ ^\ [0-9]+\ (●|✓|✗)\ release-switch\  ]] \
+        || { cat "$WORK/menu.rows"; fail "the engine is not after the groups"; }
+    [[ "$(grep -B1 -E "^ +[0-9]+ (●|✓|✗) release-switch " "$WORK/menu.plain" | sed -n 1p)" =~ ^\ *$ ]] \
+        || { cat "$WORK/menu.plain"; fail "no blank line between the groups and the engine"; }
+    [ -e "$BASE/.frozen" ] || { cat "$WORK/menu.log"; fail "Freeze in the menu did not freeze"; }
+    [ "$(grep -cE "^ +Problems$" "$WORK/menu.plain")" -ge 3 ] || { cat "$WORK/menu.plain"; fail "the Problems header is missing"; }
+    [[ "$(grep -E "❯ " "$WORK/menu.plain" | sed -n '$p')" =~ ❯\ 2\ ✗\ fixture\  ]] \
+        || { grep -E "❯ " "$WORK/menu.plain"; fail "the cursor did not stay on fixture after Freeze and r"; }
+    [ "$(grep -cE "❯ 2 ✗ fixture " "$WORK/menu.plain")" -ge 2 ] \
+        || { grep -E "❯ " "$WORK/menu.plain"; fail "the cursor was not on fixture both after Freeze and after r"; }
+    ! grep -qE "^ +[0-9]+ . (To deploy|Problems|Healthy)" "$WORK/menu.plain" || fail "a group header has a number"
+    deploy fixture unfreeze > /dev/null
+    rm "$WORK/projects/broken.env"
+
     # ↓ past the last row stops on Quit, and Enter there quits.
     on_terminal_expect "$WORK/menu.log" "Pick a project" $'jjjjjjjjj\n' \
         -- env GIT_PAGER=cat PROJECTS_DIR="$WORK/projects" TERM=xterm NO_COLOR=1 "$ROOT/deploy" \
@@ -4024,19 +4053,21 @@ if command -v script > /dev/null; then
         -- env GIT_PAGER=cat PROJECTS_DIR="$WORK/projects" TERM=xterm NO_COLOR=1 DEPLOY_RAILS=0 "$ROOT/deploy" \
         || { cat "$WORK/menu.log"; fail "the tree menu failed"; }
     tr -d '\r' < "$WORK/menu.log" | sed $'s/\033\\[[0-9?;]*[A-Za-z]//g' > "$WORK/menu.plain"
-    # The rows of the first draw: from the labels to the blank line under them.
-    awk '/^ +NAME +VERSION/ { on = 1; next } on && /^ *$/ { exit } on' "$WORK/menu.plain" | grep -vE "^ +↳ " > "$WORK/menu.rows"
+    # The rows of the first draw, without blank lines: from the labels to the detail block or key bar.
+    awk '/^ +NAME +VERSION/ { on = 1; next } on && /^ *(── |↑↓)/ { exit } on && !/^ *$/' "$WORK/menu.plain" \
+        | grep -vE "^ +↳ " > "$WORK/menu.rows"
     grep -qE "^ +NAME +VERSION +PENDING +SITE$" "$WORK/menu.plain" || { cat "$WORK/menu.plain"; fail "the menu has no column labels"; }
-    grep -qE "^ +❯ 1 ✓ fixture " "$WORK/menu.rows" || { cat "$WORK/menu.rows"; fail "fixture is not the first row"; }
-    [[ "$(sed -n 2p "$WORK/menu.rows")" =~ ^\ +2\ ✓\ ├\ s1\ +feature/x\  ]] \
+    [[ "$(sed -n 1p "$WORK/menu.rows")" =~ ^\ +Healthy$ ]] || { cat "$WORK/menu.rows"; fail "the up-to-date fixture is not under Healthy"; }
+    [[ "$(sed -n 2p "$WORK/menu.rows")" =~ ^\ +❯\ 1\ ✓\ fixture\  ]] || { cat "$WORK/menu.rows"; fail "fixture is not the first row"; }
+    [[ "$(sed -n 3p "$WORK/menu.rows")" =~ ^\ +2\ ✓\ ├\ s1\ +feature/x\  ]] \
         || { cat "$WORK/menu.rows"; fail "s1 is not under fixture"; }
-    [[ "$(sed -n 3p "$WORK/menu.rows")" =~ ^\ +3\ ○\ └\ s2,\ s3\ +free\ *$ ]] \
+    [[ "$(sed -n 4p "$WORK/menu.rows")" =~ ^\ +3\ ○\ └\ s2,\ s3\ +free\ *$ ]] \
         || { cat "$WORK/menu.rows"; fail "the free s2 and s3 are not one numbered leaf"; }
-    [[ "$(sed -n 4p "$WORK/menu.rows")" =~ ^\ +4\ (●|✓|✗)\ release-switch\  ]] \
+    [[ "$(sed -n 5p "$WORK/menu.rows")" =~ ^\ +4\ (●|✓|✗)\ release-switch\  ]] \
         || { cat "$WORK/menu.rows"; fail "the engine is not number 4"; }
-    [[ "$(sed -n 5p "$WORK/menu.rows")" =~ ^\ +Recheck\ projects$ ]] \
+    [[ "$(sed -n 6p "$WORK/menu.rows")" =~ ^\ +Recheck\ projects$ ]] \
         || { cat "$WORK/menu.rows"; fail "Recheck projects is not above Quit"; }
-    [[ "$(sed -n 6p "$WORK/menu.rows")" =~ ^\ +Quit$ ]] || { cat "$WORK/menu.rows"; fail "Quit is not the last row"; }
+    [[ "$(sed -n 7p "$WORK/menu.rows")" =~ ^\ +Quit$ ]] || { cat "$WORK/menu.rows"; fail "Quit is not the last row"; }
     grep -q "release-switch — engine" "$WORK/menu.plain" || { cat "$WORK/menu.plain"; fail "key 4 did not open the engine list"; }
     grep -qE "d  Update engine" "$WORK/menu.plain" || { cat "$WORK/menu.plain"; fail "the engine list has no Update engine"; }
     grep -qE "❯ l  Log +the engine's last commits$" "$WORK/menu.plain" || { cat "$WORK/menu.plain"; fail "the engine list has no Log"; }

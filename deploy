@@ -3572,12 +3572,13 @@ cut_text() {
     printf '%s…' "$text"
 }
 
-# The state of row $1 into M_STATE: problem, free, ship or ok, and empty for Recheck projects and Quit.
+# The state of row $1 into M_STATE: problem, free, ship or ok, and empty for group headers, Recheck
+# projects and Quit.
 menu_state() {
     M_STATE=ok
 
     case "${M_TARGET[$1]}" in
-        quit | recheck) M_STATE="" ;;
+        quit | recheck | head) M_STATE="" ;;
         *:free) M_STATE=free ;;
         *)
             if [ -n "${M_PROBLEMS[$1]}" ] && [ "${M_PROBLEMS[$1]}" != - ]; then
@@ -3598,7 +3599,7 @@ menu_widths() {
 
     for ((i = 0; i < M_COUNT; i++)); do
         case "${M_TARGET[$i]}" in
-            quit | recheck) continue ;;
+            quit | recheck | head) continue ;;
         esac
         width="$(text_width "${M_NAME[$i]}")"
         [ -z "${M_TREE[$i]}" ] || width=$((width + 2))
@@ -3657,6 +3658,15 @@ menu_line() {
     if [ "${2:-0}" -eq 1 ]; then
         mark="${C_GREEN}❯${C_OFF} "
         color="$C_BOLD"
+    fi
+
+    # A group header: a dim label (a red one over Problems), like the groups of the action list.
+    if [ "${M_TARGET[$i]}" = head ]; then
+        color="$C_DIM"
+        [ "$name" != Problems ] || color="$C_RED"
+        [ -z "$name" ] || printf '%s%s%s' "$color" "$name" "$C_OFF"
+
+        return
     fi
 
     if [ "${M_TARGET[$i]}" = quit ] || [ "${M_TARGET[$i]}" = recheck ]; then
@@ -4068,8 +4078,8 @@ menu_numbers() {
 # Reads the menu rows: one per project, its slots in use as a tree under it, one leaf for its free
 # slots, the engine, read in parallel, then Recheck projects and Quit.
 menu_read() {
-    local targets=() groups=() subs=() frees=() pships=() gprojects=() project slot free group=-1 i row
-    local rows="" ship target name version pending site problems engine sub facts none
+    local targets=() groups=() subs=() frees=() ranks=() gprojects=() project slot free group=-1 i row
+    local rows="" ship target name version pending site problems engine sub facts none rank last=""
     M_NAME=() M_VERSION=() M_PENDING=() M_SITE=() M_PROBLEMS=() M_SHIP=() M_TARGET=() M_GROUP=() M_SUB=()
     M_TREE=() M_NUM=() M_SEL=() M_FACTS=()
     none="$(printf -- '-\t%.0s' 1 2 3 4 5 6 7 8 9)-"
@@ -4121,17 +4131,23 @@ menu_read() {
         [ -n "$row" ] || row="$(printf '0\t%s\t%s\t-\t-\t-\tcannot read' "${targets[$i]}" "$name")"
         row+=$'\t'"${facts:-$none}"
         group="${groups[$i]}"
-        [ "${subs[$i]}" -ne 0 ] || pships[group]="${row%%$'\t'*}"
-        rows+="${pships[$group]}"$'\t'"$group"$'\t'"${subs[$i]}"$'\t'"$row"$'\n'
+        if [ "${subs[$i]}" -eq 0 ]; then
+            # The project's group: 1 To deploy, 2 Problems (even with something to ship), 3 Healthy.
+            IFS=$'\t' read -r ship _ _ _ _ _ problems _ <<< "$row"
+            ranks[group]=3
+            [ "$ship" != 1 ] || ranks[group]=1
+            [ -z "$problems" ] || [ "$problems" = - ] || ranks[group]=2
+        fi
+        rows+="${ranks[$group]}"$'\t'"$group"$'\t'"${subs[$i]}"$'\t'"$row"$'\n'
     done
 
     for group in "${!frees[@]}"; do
-        [ -z "${frees[$group]}" ] || rows+="${pships[$group]}"$'\t'"$group"$'\t'"9999"$'\t'"0"$'\t'"${gprojects[$group]}:free"$'\t'"${frees[$group]}"$'\tfree\t-\t-\t-\t'"$none"$'\n'
+        [ -z "${frees[$group]}" ] || rows+="${ranks[$group]}"$'\t'"$group"$'\t'"9999"$'\t'"0"$'\t'"${gprojects[$group]}:free"$'\t'"${frees[$group]}"$'\tfree\t-\t-\t-\t'"$none"$'\n'
     done
 
-    # Projects with something to ship first, else in their order; slots under their project in slot
+    # Projects by group, in the order they were added inside one; slots under their project in slot
     # order, free ones last; the engine, Recheck projects and Quit last.
-    rows="$(printf '%s' "$rows" | sort -t $'\t' -k1,1r -k2,2n -k3,3n)"
+    rows="$(printf '%s' "$rows" | sort -t $'\t' -k1,1n -k2,2n -k3,3n)"
     engine=""
     facts=""
     { IFS= read -r engine && IFS= read -r facts; } < "$MENU_TMP/engine" || true
@@ -4142,7 +4158,17 @@ menu_read() {
     rm -rf "$MENU_TMP"
     MENU_TMP=""
 
-    while IFS=$'\t' read -r _ group sub ship target name version pending site problems facts; do
+    while IFS=$'\t' read -r rank group sub ship target name version pending site problems facts; do
+        # A header over each group, and a blank line between the groups and the engine.
+        if [ "$rank" != "$last" ]; then
+            case "$rank" in
+                1) menu_head "To deploy" ;;
+                2) menu_head Problems ;;
+                3) menu_head Healthy ;;
+                *) [ -z "$last" ] || menu_head "" ;;
+            esac
+            last="$rank"
+        fi
         M_GROUP+=("$group")
         M_SUB+=("$sub")
         M_SHIP+=("$ship")
@@ -4169,16 +4195,34 @@ menu_read() {
                 ;;
         esac
 
-        M_SEL+=("$i")
         case "${M_TARGET[$i]}" in
-            quit | recheck) M_NUM+=("") ;;
+            head) M_NUM+=("") ;;
+            quit | recheck)
+                M_SEL+=("$i")
+                M_NUM+=("")
+                ;;
             *)
+                M_SEL+=("$i")
                 M_NUMBERED=$((M_NUMBERED + 1))
                 M_NUM+=("$M_NUMBERED")
                 ;;
         esac
     done
     M_PICKS="${#M_SEL[@]}"
+}
+
+# Adds a group header row with label $1 (a blank line when empty) to the menu rows. It is never a pick.
+menu_head() {
+    M_GROUP+=(-)
+    M_SUB+=(-)
+    M_SHIP+=(0)
+    M_TARGET+=(head)
+    M_NAME+=("$1")
+    M_VERSION+=(-)
+    M_PENDING+=(-)
+    M_SITE+=(-)
+    M_PROBLEMS+=(-)
+    M_FACTS+=(-)
 }
 
 # Reads row $1 again, after an action changed it.
@@ -4853,6 +4897,8 @@ project_menu() {
         case "$M_DO" in
             quit) exit 0 ;;
             refresh)
+                # The cursor stays on its row, wherever the row moves.
+                last="${M_TARGET[${M_SEL[$M_CUR]}]}"
                 reload=1
                 M_MARK=""
                 continue

@@ -680,17 +680,21 @@ cat "$WORK/all.log"
 grep -qE "^fixture +$latest +.*200, matches live" "$WORK/all.log" || fail "status --all does not show the fixture row"
 # A second project with its own settings: no base folder yet.
 printf 'DEPLOY_BASE="%s"\nCHECK_URL="http://127.0.0.1:%s/"\n' "$WORK/other" "$PORT" > "$WORK/projects/other.env"
+# A bare deploy in a pipe lists the projects, so other is seen before example is added.
+! deploy < /dev/null > /dev/null 2>&1 || fail "a bare deploy in a pipe with two projects succeeded"
 printf 'DEPLOY_BASE="%s"\n' "$WORK/example" > "$WORK/projects/example.env"
 if deploy status --all > "$WORK/all.log"; then
     fail "status --all passed with a broken project"
 fi
 cat "$WORK/all.log"
+[ "$(awk 'NR > 1 { printf "%s ", $1 }' "$WORK/all.log")" = "fixture other example release-switch " ] \
+    || fail "status --all does not list the projects in the order they were added"
 grep -qE "^other +none +.*no base folder" "$WORK/all.log" || fail "status --all does not show the second project"
 grep -qE "^example +none +.*no base folder" "$WORK/all.log" || fail "status --all does not show a project named example"
 grep -qE "^fixture +$latest " "$WORK/all.log" || fail "the second project changed the fixture row"
 [ ! -e "$WORK/other" ] || fail "status --all created a base folder"
 rm "$WORK/projects/other.env" "$WORK/projects/example.env"
-check "status --all shows each project with its own settings (example too), and fails when one is broken"
+check "status --all shows each project with its own settings (example too) in added order, and fails when one is broken"
 
 step "Deploy times: today, yesterday, older"
 # Two more projects with a live release from yesterday and from 3 days ago, at noon in Toronto.
@@ -3696,10 +3700,31 @@ row="$(menu_row fixture)"
 cp "$WORK/projects/fixture.env" "$WORK/projects/other.env"
 cp "$WORK/projects/fixture.env" "$WORK/projects/example.env"
 ! deploy < /dev/null > /dev/null 2> "$WORK/menu.log" || fail "a bare deploy in a pipe with three projects succeeded"
-grep -q "name a project (example fixture other)" "$WORK/menu.log" || fail "a bare deploy in a pipe does not ask for a project"
+# fixture was there first; the two new ones go after it, by name.
+grep -q "name a project (fixture example other)" "$WORK/menu.log" || fail "a bare deploy in a pipe does not ask for a project"
 row="$(menu_row example)"
 [[ "$row" == $'1\texample\texample\t'*$' → v2026.11.20000\t1 commit\tsite ok\t-' ]] || fail "menu row of a project named example: $row"
 rm "$WORK/projects/other.env" "$WORK/projects/example.env"
+# projects/.order keeps the added order: a new project goes last, a removed one drops out, and the
+# list still works when the folder cannot be written.
+cp "$WORK/projects/fixture.env" "$WORK/projects/zeta.env"
+cp "$WORK/projects/fixture.env" "$WORK/projects/alpha.env"
+! deploy < /dev/null > /dev/null 2>&1 || fail "a bare deploy in a pipe with three projects succeeded"
+[ "$(tr '\n' ' ' < "$WORK/projects/.order")" = "fixture alpha zeta " ] || fail "projects/.order: $(cat "$WORK/projects/.order")"
+rm "$WORK/projects/alpha.env"
+cp "$WORK/projects/fixture.env" "$WORK/projects/aaa.env"
+! deploy < /dev/null > /dev/null 2> "$WORK/menu.log" || fail "a bare deploy in a pipe with three projects succeeded"
+grep -q "name a project (fixture zeta aaa)" "$WORK/menu.log" || { cat "$WORK/menu.log"; fail "a new project is not last"; }
+[ "$(tr '\n' ' ' < "$WORK/projects/.order")" = "fixture zeta aaa " ] || fail "a removed project stayed in projects/.order"
+rm "$WORK/projects/aaa.env"
+chmod a-w "$WORK/projects"
+! deploy < /dev/null > /dev/null 2> "$WORK/menu.log" || fail "a bare deploy in a pipe with two projects succeeded"
+chmod u+w "$WORK/projects"
+grep -q "name a project (fixture zeta)" "$WORK/menu.log" || { cat "$WORK/menu.log"; fail "a read-only projects folder broke the list"; }
+grep -q "zeta" "$WORK/projects/.order" || fail "a read-only projects folder had its order file written"
+[ -z "$(find "$WORK/projects" -name '.order.*')" ] || fail "a temp order file was left behind"
+rm "$WORK/projects/zeta.env"
+check "projects keep the order they were added in (projects/.order)"
 if command -v script > /dev/null; then
     live="$(live_release)"
     # j moves to the second row, r reads the rows again, q quits.
@@ -3714,6 +3739,35 @@ if command -v script > /dev/null; then
     [[ "$(sed -n '$p' "$WORK/menu.rows")" =~ ❯\ 2\  ]] \
         || { cat "$WORK/menu.rows"; fail "the cursor left the second row after r"; }
     [ "$(live_release)" = "$live" ] || fail "q in the menu deployed"
+
+    # Groups by state, each in added order (broken was added before fixture): To deploy, then
+    # Problems, then a blank line over the engine. Freeze moves fixture to Problems, after broken, and
+    # the cursor goes with it, after the action and after r.
+    printf 'DEPLOY_BASE="%s"\n' "$WORK/broken" > "$WORK/projects/broken.env"
+    printf 'broken\nfixture\n' > "$WORK/projects/.order"
+    on_terminal_expect "$WORK/menu.log" "Pick a project" $'\n' "fixture — production" z "Reason (optional)" $'\n' \
+        "Pick a project" r "Pick a project" q \
+        -- env GIT_PAGER=cat PROJECTS_DIR="$WORK/projects" TERM=xterm NO_COLOR=1 DEPLOY_RAILS=0 "$ROOT/deploy" \
+        || { cat "$WORK/menu.log"; fail "the menu failed on Freeze"; }
+    tr -d '\r' < "$WORK/menu.log" | sed $'s/\033\\[[0-9?;]*[A-Za-z]//g' > "$WORK/menu.plain"
+    # The rows of the first draw without blank lines, problem lines and slots, spaces squeezed.
+    awk '/^ +NAME +VERSION/ { on = 1; next } on && /^ *(── |↑↓)/ { exit } on && !/^ *$/' "$WORK/menu.plain" \
+        | grep -vE "^ +↳ |[├└] " | tr -s ' ' > "$WORK/menu.rows"
+    [[ "$(sed -n '1,4p' "$WORK/menu.rows" | tr '\n' '|')" =~ ^\ To\ deploy\|\ ❯\ 1\ ●\ fixture\ [^|]*\|\ Problems\|\ [0-9]+\ ✗\ broken[^|]*\|$ ]] \
+        || { cat "$WORK/menu.rows"; fail "the first menu has no To deploy and Problems groups in order"; }
+    [[ "$(sed -n 5p "$WORK/menu.rows")" =~ ^\ [0-9]+\ (●|✓|✗)\ release-switch\  ]] \
+        || { cat "$WORK/menu.rows"; fail "the engine is not after the groups"; }
+    [[ "$(grep -B1 -E "^ +[0-9]+ (●|✓|✗) release-switch " "$WORK/menu.plain" | sed -n 1p)" =~ ^\ *$ ]] \
+        || { cat "$WORK/menu.plain"; fail "no blank line between the groups and the engine"; }
+    [ -e "$BASE/.frozen" ] || { cat "$WORK/menu.log"; fail "Freeze in the menu did not freeze"; }
+    [ "$(grep -cE "^ +Problems$" "$WORK/menu.plain")" -ge 3 ] || { cat "$WORK/menu.plain"; fail "the Problems header is missing"; }
+    [[ "$(grep -E "❯ " "$WORK/menu.plain" | sed -n '$p')" =~ ❯\ 2\ ✗\ fixture\  ]] \
+        || { grep -E "❯ " "$WORK/menu.plain"; fail "the cursor did not stay on fixture after Freeze and r"; }
+    [ "$(grep -cE "❯ 2 ✗ fixture " "$WORK/menu.plain")" -ge 2 ] \
+        || { grep -E "❯ " "$WORK/menu.plain"; fail "the cursor was not on fixture both after Freeze and after r"; }
+    ! grep -qE "^ +[0-9]+ . (To deploy|Problems|Healthy)" "$WORK/menu.plain" || fail "a group header has a number"
+    deploy fixture unfreeze > /dev/null
+    rm "$WORK/projects/broken.env"
 
     # ↓ past the last row stops on Quit, and Enter there quits.
     on_terminal_expect "$WORK/menu.log" "Pick a project" $'jjjjjjjjj\n' \
@@ -3924,7 +3978,7 @@ if command -v script > /dev/null; then
     # swap moves up to the title of the view before (the lines drawn), no line of it is left, and
     # after Back the screen is the same as before Enter, cursor row and detail block too. Five more
     # projects make the project list taller than the action list with the block on, and shorter
-    # with it off. Rows: example-a to example-e, fixture, the engine.
+    # with it off. Rows: fixture and its slots, example-a to example-e, the engine.
     # Without slots, so each is one row.
     for name in example-a example-b example-c example-d example-e; do
         sed '/^STAGING_/d' "$WORK/projects/fixture.env" > "$WORK/projects/$name.env"
@@ -3972,7 +4026,7 @@ if command -v script > /dev/null; then
 
     # An action prints its output under the list, and the project list comes back under the output,
     # with no mark for an action that changes nothing. Enter on it swaps only that one.
-    on_terminal_expect "$WORK/menu.log" "Pick a project" $'6\n' "letter or ↑↓" s "Pick a project" $'\n' \
+    on_terminal_expect "$WORK/menu.log" "Pick a project" $'1\n' "letter or ↑↓" s "Pick a project" $'\n' \
         "letter or ↑↓" b "Pick a project" q \
         -- bash -c 'stty cols 80 rows 50; exec "$@"' bash env GIT_PAGER=cat PROJECTS_DIR="$WORK/projects" TERM=xterm \
         NO_COLOR=1 "$ROOT/deploy" \
@@ -3999,19 +4053,21 @@ if command -v script > /dev/null; then
         -- env GIT_PAGER=cat PROJECTS_DIR="$WORK/projects" TERM=xterm NO_COLOR=1 DEPLOY_RAILS=0 "$ROOT/deploy" \
         || { cat "$WORK/menu.log"; fail "the tree menu failed"; }
     tr -d '\r' < "$WORK/menu.log" | sed $'s/\033\\[[0-9?;]*[A-Za-z]//g' > "$WORK/menu.plain"
-    # The rows of the first draw: from the labels to the blank line under them.
-    awk '/^ +NAME +VERSION/ { on = 1; next } on && /^ *$/ { exit } on' "$WORK/menu.plain" | grep -vE "^ +↳ " > "$WORK/menu.rows"
+    # The rows of the first draw, without blank lines: from the labels to the detail block or key bar.
+    awk '/^ +NAME +VERSION/ { on = 1; next } on && /^ *(── |↑↓)/ { exit } on && !/^ *$/' "$WORK/menu.plain" \
+        | grep -vE "^ +↳ " > "$WORK/menu.rows"
     grep -qE "^ +NAME +VERSION +PENDING +SITE$" "$WORK/menu.plain" || { cat "$WORK/menu.plain"; fail "the menu has no column labels"; }
-    grep -qE "^ +❯ 1 ✓ fixture " "$WORK/menu.rows" || { cat "$WORK/menu.rows"; fail "fixture is not the first row"; }
-    [[ "$(sed -n 2p "$WORK/menu.rows")" =~ ^\ +2\ ✓\ ├\ s1\ +feature/x\  ]] \
+    [[ "$(sed -n 1p "$WORK/menu.rows")" =~ ^\ +Healthy$ ]] || { cat "$WORK/menu.rows"; fail "the up-to-date fixture is not under Healthy"; }
+    [[ "$(sed -n 2p "$WORK/menu.rows")" =~ ^\ +❯\ 1\ ✓\ fixture\  ]] || { cat "$WORK/menu.rows"; fail "fixture is not the first row"; }
+    [[ "$(sed -n 3p "$WORK/menu.rows")" =~ ^\ +2\ ✓\ ├\ s1\ +feature/x\  ]] \
         || { cat "$WORK/menu.rows"; fail "s1 is not under fixture"; }
-    [[ "$(sed -n 3p "$WORK/menu.rows")" =~ ^\ +3\ ○\ └\ s2,\ s3\ +free\ *$ ]] \
+    [[ "$(sed -n 4p "$WORK/menu.rows")" =~ ^\ +3\ ○\ └\ s2,\ s3\ +free\ *$ ]] \
         || { cat "$WORK/menu.rows"; fail "the free s2 and s3 are not one numbered leaf"; }
-    [[ "$(sed -n 4p "$WORK/menu.rows")" =~ ^\ +4\ (●|✓|✗)\ release-switch\  ]] \
+    [[ "$(sed -n 5p "$WORK/menu.rows")" =~ ^\ +4\ (●|✓|✗)\ release-switch\  ]] \
         || { cat "$WORK/menu.rows"; fail "the engine is not number 4"; }
-    [[ "$(sed -n 5p "$WORK/menu.rows")" =~ ^\ +Recheck\ projects$ ]] \
+    [[ "$(sed -n 6p "$WORK/menu.rows")" =~ ^\ +Recheck\ projects$ ]] \
         || { cat "$WORK/menu.rows"; fail "Recheck projects is not above Quit"; }
-    [[ "$(sed -n 6p "$WORK/menu.rows")" =~ ^\ +Quit$ ]] || { cat "$WORK/menu.rows"; fail "Quit is not the last row"; }
+    [[ "$(sed -n 7p "$WORK/menu.rows")" =~ ^\ +Quit$ ]] || { cat "$WORK/menu.rows"; fail "Quit is not the last row"; }
     grep -q "release-switch — engine" "$WORK/menu.plain" || { cat "$WORK/menu.plain"; fail "key 4 did not open the engine list"; }
     grep -qE "d  Update engine" "$WORK/menu.plain" || { cat "$WORK/menu.plain"; fail "the engine list has no Update engine"; }
     grep -qE "❯ l  Log +the engine's last commits$" "$WORK/menu.plain" || { cat "$WORK/menu.plain"; fail "the engine list has no Log"; }
@@ -4055,6 +4111,8 @@ if command -v script > /dev/null; then
     # counts them, and the symbols stay without color: ✗ frozen, ✓ the up-to-date s1, ○ the free s3.
     # One redraw (j) moves up exactly the lines drawn.
     cp "$WORK/fixture.env" "$WORK/projects/example-long-name-20.env"
+    # The order file puts the new project first, so it is the first row of its group.
+    printf 'example-long-name-20\nfixture\n' > "$WORK/projects/.order"
     printf 'feature/a-very-long-branch-name-for-the-menu-width-test\n' > "$SLOT2/BRANCH"
     deploy fixture freeze "menu width" > /dev/null
     on_terminal_expect "$WORK/menu.log" "Pick a project" jq \

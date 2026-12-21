@@ -111,7 +111,7 @@ git -C "$REPO" symbolic-ref HEAD refs/heads/develop
 git -C "$WORK/src" push --quiet "$REPO" develop
 git -C "$WORK/src" push --quiet "$REPO" "develop:refs/tags/v2026.11.4"
 
-for folder in www s1 s2 s3; do
+for folder in www s1 s2 s3 blog shop; do
     mkdir -p "$DOMAIN/$folder/shared/data"
     printf 'APP_ENV=production\n' > "$DOMAIN/$folder/shared/.env"
     printf 'hello\n' > "$DOMAIN/$folder/shared/data/note.txt"
@@ -127,11 +127,11 @@ STAGING_URL="http://{slot}.localhost:$PORT/"
 NOTIFY_CMD='printf "%s\\n" "\$NOTIFY_TEXT" >> "$WORK/alerts.log"'
 EOF
 
-# Serves production, or a slot for an sN. host, from its current/public.
+# Serves production, or a slot, blog or shop for an sN., blog. or shop. host, from its current/public.
 cat > "$WORK/router.php" <<EOF
 <?php
 \$base = '$DOMAIN/www';
-if (preg_match('/^(s[0-9]+)\\./', \$_SERVER['HTTP_HOST'] ?? '', \$m)) {
+if (preg_match('/^(s[0-9]+|blog|shop)\\./', \$_SERVER['HTTP_HOST'] ?? '', \$m)) {
     \$base = '$DOMAIN/' . \$m[1];
 }
 // Before the first release, like a hosting placeholder page.
@@ -170,6 +170,20 @@ printf 'Capturing the menu\n'
 commit develop "Show prices in CAD"
 commit develop "Cache the city list" v2026.11.6
 commit feature/search "Search by airport"
+# Two more projects for the menu groups, added after example (the menu shows them in that order):
+# blog, up to date, and shop, frozen.
+"$ENGINE" status --all > /dev/null 2>&1 || true
+for name in blog shop; do
+    cat > "$WORK/release-switch/projects/$name.env" <<EOF
+DEPLOY_BASE="$DOMAIN/$name"
+CHECK_URL="http://$name.localhost:$PORT/"
+REPO_URL="file://$REPO"
+COMPOSER_BIN=composer
+EOF
+done
+"$ENGINE" blog > /dev/null
+"$ENGINE" shop > /dev/null
+"$ENGINE" shop freeze "moving to a new host" > /dev/null
 KEYS=q capture menu
 
 # SCREENSHOT_ANSI=<folder> keeps the raw captures there, for a look.

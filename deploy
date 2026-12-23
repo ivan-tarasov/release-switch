@@ -967,6 +967,9 @@ on_exit() {
 
     if [ "$status" -ne 0 ] && [ -n "$ACTION" ]; then
         log_event "$ACTION" "$LOG_RELEASE" "failed: $STAGE"
+
+        # Under the lock only, so they never pile up while deploys keep failing.
+        [ "$ACTION" != deploy ] || [ -z "$LOCK_DIR" ] || prune_failed
     fi
 
     release_lock_break
@@ -2167,6 +2170,17 @@ prune() {
         esac
 
         remove_release_folder "$release"
+    done
+}
+
+# Removes the .failed-* releases but the newest, which a person may still want to read.
+prune_failed() {
+    local dir newest=""
+
+    for dir in "$DEPLOY_BASE"/releases/.failed-*; do
+        [ -e "$dir" ] || continue
+        [ -z "$newest" ] || remove_release_folder "$newest"
+        newest="${dir##*/}"
     done
 }
 

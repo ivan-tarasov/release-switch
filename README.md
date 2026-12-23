@@ -188,7 +188,8 @@ Each project has a base folder on the server:
 9. deletes all but the last `KEEP_RELEASES` releases, and any `.failed-*` folder. It always keeps
    the release that was live before this deploy, since requests may still run in it; that one can
    go on the next deploy. It also keeps the rollback target. `deploy <project> prune` does the
-   same without a deploy.
+   same without a deploy. A deploy that fails deletes the `.failed-*` folders too, but the newest, so
+   they do not pile up while deploys keep failing.
 
 If a step before the switch fails, the new folder is deleted and the old release stays live.
 When a deploy fails after `deploy.conf` was loaded, its `failed()` step runs once (see

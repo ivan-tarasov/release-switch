@@ -4776,6 +4776,19 @@ PATH="$CRON/full:$PATH" MIN_FREE_MB=999999999 deploy cron > /dev/null 2> "$WORK/
 grep -q "under MIN_FREE_MB" "$WORK/cron.err" || fail "a full disk that stops the lock is not named: $(cat "$WORK/cron.err")"
 check "nothing new: quiet; a new commit: fails with an alert that names the free space"
 
+step "Cron: failed releases do not pile up while deploys keep failing"
+cron_run
+mkdir "$CRON_BASE/releases/.failed-20260101-000000-aaaaaaa" "$CRON_BASE/releases/.failed-20260102-000000-bbbbbbb"
+REPO="$CRON_REPO" commit "cron failed releases"
+FIXTURE_FAIL_BUILD=1 cron_run
+[ "$(cd "$CRON_BASE/releases" && echo .failed-*)" = .failed-20260102-000000-bbbbbbb ] \
+    || fail "a failed build did not keep only the newest failed release"
+CHECK_URL="http://127.0.0.1:$PORT/missing" CHECK_WAIT=1 cron_run
+failed="$(cd "$CRON_BASE/releases" && echo .failed-*)"
+[[ "$failed" == .failed-2*-"$(git -C "$CRON_REPO" rev-parse --short develop)" ]] && [[ "$failed" != *" "* ]] \
+    || fail "a failed check did not leave only its own failed release: $failed"
+check "a failed build and a failed check each leave only the newest .failed-* release"
+
 rm -rf "${CRON:?}" "$WORK/projects/cron.env"
 
 printf '\nAll deploy tests passed.\n'

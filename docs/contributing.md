@@ -14,7 +14,8 @@ folder and serves it with `php -S`. It covers:
   `--version`, `--quiet`, `--ref`, the wait for a release tag, the no-release marker and
   `--no-wait`, skipped commits, `freeze`, `down` and `up`.
 - Deploys that keep failing on cron: one alert per problem, 3 tries per commit, the backup from
-  before the first try, low free space, an unreachable repo and old failed releases.
+  before the first try, low free space, an unreachable repo, a missing branch, a wrong name given by
+  hand, a broken `deploy.conf` and old failed releases.
 - Help: the full help, per-command help (`<command> --help`, `-h`, `help <command>`), typo hints,
   usage errors that show the help's usage line, and that the [Commands](../README.md#commands) block lists
   every command and every form of `deploy help <command>`.

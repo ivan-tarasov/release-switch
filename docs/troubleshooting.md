@@ -60,6 +60,22 @@ The deployed branch has no `deploy.conf` in the repo root. Add one with at least
 `deploy.conf has no build step`. `init` says
 `<checkout> has no deploy.conf; update it to a commit that has one`: pull the checkout first.
 
+## deploy.conf does not load
+
+```
+deploy: deploy.conf does not load: line 12: syntax error near unexpected token `}'
+deploy: deploy.conf does not load: it stops with exit code 1
+```
+
+`deploy.conf` has a syntax error, or a command outside its functions fails: the engine loads it with
+`set -eu`, so an unset variable or a failed command there stops it. The error has the line when bash
+gives one. Nothing was built, and the old release stays live. Fix the file and push. A deploy also
+stops when the file has no `build()` step or uses names of the engine. Each of these counts as a
+failed try of the commit, at the stage `deploy.conf`: after 3, plain deploys skip it (see
+[A deploy says a commit failed its check](#a-deploy-says-a-commit-failed-its-check)). `down`, `up`
+and `cache` stop with the same error when the live release has such a file. A rollback only warns
+that it does not run `after_rollback`.
+
 ## A step failed or ran too long
 
 ```
@@ -109,7 +125,8 @@ with the same hint. The rollback stands; check the site.
 
 A plain `deploy` (no `--force`, no `--ref`) found that the newest commit of the branch broke the
 site before (its site check failed and the deploy switched back, or a plain `rollback` left it), or
-failed 3 times before the switch, in `preflight`, `backup`, `build` or `verify`.
+failed 3 times before the switch: a `deploy.conf` that does not load, `preflight`, `backup`, `build`,
+`verify` or the switch itself.
 It builds nothing and exits with 0, like "Nothing new", so cron does not break the site, or build and
 back up for nothing, every run;
 with `--quiet` it prints nothing. `status` shows it on a `Skips:` line, and `status --all` and the
@@ -131,6 +148,10 @@ no alert, write no log line and, with `--quiet`, print nothing. They still exit 
 `deploy example` by hand to see the whole error. `deploy ok again (was failed: clone)` says the
 problem is over. To be told again, remove `<base>/.deploy-failed`.
 
+An unreachable repo (`failed: clone`) and a missing `DEPLOY_BRANCH` (`failed: branch not found`) are
+two problems, each with its own alert. A `--ref`, `--branch` or `--pr` you name that is not in the
+repo fails and alerts too, but it is not a problem of the plain deploy: cron does not remember it.
+
 ## Cannot clone or fetch the repo
 
 ```
@@ -141,8 +162,11 @@ Try: git ls-remote git@github-example:owner/example.git, and check REPO_URL, the
 The server cannot read the repo. Run the `git ls-remote` from the hint. If it fails, check
 `REPO_URL` in `projects/example.env`, the deploy key and the `Host` entry in `~/.ssh/config` (see
 [Adding a project](../README.md#adding-a-project)). A staging slot says
-`could not fetch PR #N from <repo>` for the same cause. A wrong name says
-`no branch <name> in the repo` or `no tag, branch or commit <ref> in the repo`.
+`could not fetch PR #N from <repo>` for the same cause, `--branch` and `--pr` say
+`could not read <repo>`, and `--ref` may say `could not check out <ref> from <repo>`. A wrong name says
+`no branch <name> in the repo`, `no pull request #N in the repo` or
+`no tag, branch or commit <ref> in the repo`. When `no branch <name> in the repo` comes from a plain
+deploy, the project's own branch is gone: check `DEPLOY_BRANCH`, or give the slot another branch.
 
 ## Unknown release in rollback
 

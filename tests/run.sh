@@ -4835,6 +4835,79 @@ cron_run
 [ "$(grep -c "^deploy|" "$ALERTS")" = 2 ] || fail "nothing new after NOTIFY_ON=all alerted: $(cat "$ALERTS")"
 check "low space, an unreachable repo: one alert, one log line, one ok again; a run without --quiet shows the error"
 
+step "Cron: a wrong --ref, --branch or --pr never hides an outage"
+cron_reset
+[ ! -e "$CRON_BASE/.deploy-failed" ] || fail "a failure is left from before"
+next_second
+if NOTIFY_CMD="$cron_alert" deploy cron --ref typo > /dev/null 2> "$WORK/cron.err"; then
+    fail "a wrong --ref deployed"
+fi
+grep -qxF "deploy: no tag, branch or commit typo in the repo" "$WORK/cron.err" || fail "no error for a wrong --ref"
+[ "$(grep -c "^deploy|failed|" "$ALERTS")" = 1 ] || fail "a wrong --ref did not alert"
+[ ! -e "$CRON_BASE/.deploy-failed" ] || fail "a wrong --ref changed what cron remembers"
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 2 2 "an unreachable repo after a wrong --ref"
+# A wrong name during a known outage: the outage stays known.
+next_second
+if deploy cron --ref typo > /dev/null 2>&1; then
+    fail "a wrong --ref deployed"
+fi
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 silent 2 3 "a known outage after a wrong --ref"
+cron_run
+cron_expect 0 silent 3 3 "the repo is back after a wrong --ref"
+
+# A slot keeps its own state. Its first deploy, with no cron before it.
+mkdir -p "$CRON/s1/shared/data"
+cp "$CRON_BASE/shared/.env" "$CRON/s1/shared/.env"
+for args in "--branch typo" "--pr 99"; do
+    next_second
+    # shellcheck disable=SC2086 # One argument per word.
+    if deploy cron@s1 $args > /dev/null 2> "$WORK/cron.err"; then
+        fail "a slot deployed with a wrong $args"
+    fi
+    grep -qE "^deploy: no (branch typo|pull request #99) in the repo" "$WORK/cron.err" || fail "no error for a wrong $args"
+    [ ! -e "$CRON/s1/.deploy-failed" ] || fail "a wrong $args changed what cron remembers"
+    # The repo does not answer: not called a wrong name, and remembered.
+    # shellcheck disable=SC2086 # One argument per word.
+    if REPO_URL="file://$CRON/nope.git" deploy cron@s1 $args > /dev/null 2> "$WORK/cron.err"; then
+        fail "a slot deployed $args from an unreachable repo"
+    fi
+    grep -qF "deploy: could not read file://$CRON/nope.git" "$WORK/cron.err" \
+        || fail "$args does not say the repo is unreachable: $(cat "$WORK/cron.err")"
+    grep -q "^failed: clone" "$CRON/s1/.deploy-failed" || fail "an outage with $args is not remembered"
+    rm -f "$CRON/s1/.deploy-failed"
+done
+rm -rf "${CRON:?}/s1"
+check "a wrong name alerts, but leaves the state; the outage after it alerts once"
+
+step "Cron: a missing DEPLOY_BRANCH and an unreachable repo are two problems"
+cron_reset
+DEPLOY_BRANCH=nope cron_run
+cron_expect 1 loud 1 1 "a missing branch, run 1"
+grep -qF "deploy: no branch nope in the repo" "$WORK/cron.err" || fail "no error for a missing branch: $(cat "$WORK/cron.err")"
+DEPLOY_BRANCH=nope cron_run
+cron_expect 1 silent 1 1 "a missing branch, run 2"
+# --force finds the same problem, and a good --ref does not end it.
+next_second
+if DEPLOY_BRANCH=nope NOTIFY_CMD="$cron_alert" deploy cron --force > /dev/null 2>&1; then
+    fail "--force deployed a missing branch"
+fi
+next_second
+DEPLOY_BRANCH=nope NOTIFY_CMD="$cron_alert" deploy cron --ref develop --force > /dev/null || fail "--ref failed"
+DEPLOY_BRANCH=nope cron_run
+cron_expect 1 silent 1 2 "a missing branch after --force and a good --ref"
+DEPLOY_BRANCH=nope REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 2 3 "an unreachable repo after a missing branch"
+cron_run
+cron_expect 0 silent 3 3 "the branch and the repo are back"
+# git clones a tag in DEPLOY_BRANCH too.
+git -C "$CRON_REPO" tag cron-tag develop
+DEPLOY_BRANCH=cron-tag cron_run
+git -C "$CRON_REPO" tag -d cron-tag > /dev/null
+cron_expect 0 silent 3 4 "a tag in DEPLOY_BRANCH"
+check "a missing branch alerts once, and the outage after it too"
+
 step "Cron: an alert that could not be sent goes out on the next run"
 cron_reset
 NOTIFY_CMD="exit 3" REPO_URL="file://$CRON/nope.git" cron_run
@@ -4962,6 +5035,95 @@ cron_run
 cron_expect 0 silent 1 1 "a new commit after a skipped one"
 [ "$(cron_live)" != "$live" ] || fail "a new commit after a skipped one was not deployed"
 check "--force and a new commit build again; ok again is sent once"
+
+step "Cron: a deploy.conf that does not load is tried 3 times, then skipped"
+# A commit with the good deploy.conf and line $2 (none: just the good one) at its end.
+cron_conf() {
+    local tmp="$WORK/commit"
+    rm -rf "$tmp"
+    git clone --quiet --branch develop "$CRON_REPO" "$tmp"
+    printf '%s\n' "$1" > "$tmp/VERSION"
+    { cat "$CRON/good.conf"; [ -z "${2:-}" ] || printf '%s\n' "$2"; } > "$tmp/deploy.conf"
+    git -C "$tmp" -c user.name=test -c user.email=test@example.com commit --quiet -am "$1"
+    git -C "$tmp" push --quiet origin develop
+}
+
+git -C "$CRON_REPO" show develop:deploy.conf > "$CRON/good.conf"
+live="$(cron_live)"
+line="$(($(wc -l < "$CRON/good.conf") + 1))"
+cron_conf "cron conf syntax" ")"
+broken="$(git -C "$CRON_REPO" rev-parse --short develop)"
+cron_reset
+cron_run
+cron_expect 1 loud 1 1 "a syntax error, run 1"
+grep -q "^deploy: deploy.conf does not load: line $line: syntax error" "$WORK/cron.err" \
+    || fail "no error with the line of the syntax error: $(cat "$WORK/cron.err")"
+grep -q "^deploy|failed|cron: deploy .*: failed: deploy.conf (deploy.conf does not load: line $line: syntax error" "$ALERTS" \
+    || fail "the alert does not name the syntax error: $(cat "$ALERTS")"
+cron_run
+cron_expect 1 silent 1 1 "a syntax error, run 2"
+cron_run
+cron_expect 1 loud 2 2 "a syntax error, run 3"
+cron_run
+cron_expect 0 silent 2 2 "a syntax error, run 4"
+deploy cron > "$WORK/cron.out"
+[ "$(cat "$WORK/cron.out")" = "==> $broken failed 3 times at deploy.conf; push a fix, or deploy cron --force" ] \
+    || fail "a plain deploy does not say why it skips: $(cat "$WORK/cron.out")"
+next_second
+if deploy cron --force > /dev/null 2> "$WORK/cron.err"; then
+    fail "--force with a syntax error in deploy.conf succeeded"
+fi
+grep -q "deploy.conf does not load" "$WORK/cron.err" || fail "--force did not try the skipped commit"
+[ "$(cron_live)" = "$live" ] && [ ! -d "$CRON_BASE/.deploy.lock" ] || fail "a syntax error switched or left the lock"
+cron_conf "cron conf fixed"
+cron_run
+[ "$CRON_CODE" = 0 ] && [ "$(cron_live)" != "$live" ] || fail "a new commit after a syntax error was not deployed"
+
+# It parses, but fails while loading, has no build step or takes an engine name.
+while IFS='|' read -r line message; do
+    cron_conf "cron conf $line" "$line"
+    cron_reset
+    cron_run
+    cron_expect 1 loud 1 1 "deploy.conf with $line"
+    grep -qF "deploy: deploy.conf $message" "$WORK/cron.err" || fail "no clear error for $line: $(cat "$WORK/cron.err")"
+    grep -q "^$(git -C "$CRON_REPO" rev-parse develop) deploy.conf$" "$CRON_BASE/.deploy-tries" || fail "$line is not counted as a try"
+done <<'CONF'
+echo "$NOT_SET_HERE"|does not load: line
+false|does not load: it stops with exit code 1
+exit 0|does not load: it stops with exit code 0
+unset -f build|has no build step
+KEEP_RELEASES=3|uses names of the engine: KEEP_RELEASES
+CONF
+# A good file that only loads with a shell option it sets itself.
+cron_conf "cron conf extglob" "shopt -s extglob
+others() { ls -d !(keep); }"
+cron_run
+[ "$CRON_CODE" = 0 ] || fail "a deploy.conf with extglob failed: $(cat "$WORK/cron.err")"
+check "one alert for the error, one for giving up; --force and a new commit try again; every deploy.conf fault counts"
+
+step "A syntax error in the live deploy.conf stops down, up and cache; a rollback says it skips after_rollback"
+target="$(cron_live)"
+cron_conf "cron conf rollback"
+cron_run
+live="$(cron_live)"
+printf ')\n' >> "$CRON_BASE/releases/$live/deploy.conf"
+for args in "down --yes" up "cache --yes"; do
+    code=0
+    # shellcheck disable=SC2086 # One argument per word.
+    deploy cron $args > /dev/null 2> "$WORK/cron.err" || code=$?
+    [ "$code" = 1 ] || fail "$args with a syntax error in deploy.conf exited with $code"
+    grep -q "^deploy: deploy.conf does not load: line " "$WORK/cron.err" || fail "$args does not name the syntax error"
+done
+[ ! -e "$CRON_BASE/.down" ] || fail "a failed down marked the site as down"
+printf ')\n' >> "$CRON_BASE/releases/$target/deploy.conf"
+deploy cron rollback --yes > /dev/null 2> "$WORK/cron.err" || fail "a rollback to a release with a broken deploy.conf failed"
+[ "$(cron_live)" = "$target" ] || fail "the rollback did not switch"
+grep -q "not running after_rollback: deploy.conf of $target does not load: line " "$WORK/cron.err" \
+    || fail "the rollback does not say it skips after_rollback: $(cat "$WORK/cron.err")"
+[[ "$(tail -n1 "$CRON_BASE/deploy.log")" == *rollback*"ok, from $live"* ]] || fail "the rollback is not in the log"
+cron_conf "cron conf good again"
+cron_run
+check "down, up and cache failed with the line; the rollback finished and was logged"
 
 step "The 3 tries also stop a first deploy, and a slot counts its own"
 git -C "$CRON_REPO" branch other develop

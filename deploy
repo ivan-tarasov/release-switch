@@ -86,6 +86,9 @@ FAILURE_MESSAGE=""
 THIS_RESULT=""
 THIS_TRIES=0
 
+# 1 when the name given with --ref, --branch or --pr is not in the repo, set by no_such_name.
+WRONG_NAME=0
+
 # Set to 1 by notify when an alert could not be sent.
 NOTIFY_FAILED=0
 
@@ -1332,15 +1335,16 @@ write_failure() {
 TRIES_FILE=".deploy-tries"
 
 # Sets THIS_RESULT, how this deploy failed, and THIS_TRIES, the tries of its commit with this one:
-# 0 when it does not count. A failed clone or low free space is not the commit's fault, Ctrl-C
-# (exit status $1 is 130) is a person, and the live commit is never built again by cron.
+# 0 when it does not count. A broken deploy.conf is the commit's fault, like a failed build; a failed
+# clone or low free space is not. Ctrl-C (exit status $1 is 130) is a person, and the live commit is
+# never built again by cron.
 this_failure() {
     THIS_RESULT="failed: $STAGE"
     THIS_TRIES=0
     [ "$SWITCHED" -eq 0 ] && [ -n "$DEPLOY_SHA" ] && [ "${1:-1}" -ne 130 ] || return 0
 
     case "$STAGE" in
-        preflight | backup | build | verify | switch) ;;
+        deploy.conf | preflight | backup | build | verify | switch) ;;
         *) return 0 ;;
     esac
 
@@ -1364,9 +1368,9 @@ count_try() {
 }
 
 # True when the last run failed the same way as this one (this_failure): same stage, same commit. A
-# failure after the switch is always news.
+# failure after the switch and a wrong name given by hand are always news.
 is_known_failure() {
-    [ "$SWITCHED" -eq 0 ] && read_failure \
+    [ "$SWITCHED" -eq 0 ] && [ "$WRONG_NAME" -eq 0 ] && read_failure \
         && [ "$FAILURE_RESULT" = "$THIS_RESULT" ] && [ "$FAILURE_SHA" = "${DEPLOY_SHA:--}" ]
 }
 
@@ -1386,6 +1390,8 @@ record_failure() {
 
     NOTIFY_FAILED=0
     log_event deploy "$LOG_RELEASE" "$THIS_RESULT"
+    # Not a problem of the plain deploy, so what cron remembers stays.
+    [ "$WRONG_NAME" -eq 0 ] || return 0
 
     if [ "$NOTIFY_FAILED" -eq 1 ]; then
         sent=late
@@ -1855,10 +1861,48 @@ conf_clashes() (
     done
 )
 
+# Prints why deploy.conf $1 does not load, or nothing when it does: what bash says, from its first
+# line that names the file ("line 2: syntax error ..."), or the exit code. Loads it in a subshell:
+# an error while loading ends the shell, and with an EXIT trap bash 3.2 may then exit with 0. Not
+# with bash -n: that refuses a good file which turns extglob on first.
+conf_problem() {
+    local text status named
+
+    set +e
+    text="$(conf_trial "$1" 2>&1)"
+    status=$?
+    set -e
+    [ "${text##*$'\n'}" != loaded ] || return 0
+
+    named="$(grep -nF -m1 -- "$1: " <<< "$text" | cut -d: -f1)" || true
+    text="$(printf '%s\n' "$text" | tail -n "+${named:-1}")"
+    text="${text//"$1: "/}"
+    printf '%s\n' "${text:-it stops with exit code $status}"
+}
+
+# Loads deploy.conf $1 like load_conf, and ends its output with "loaded" when it got to the end.
+conf_trial() {
+    set -eu
+    SHARED=()
+    COPY_FROM_LIVE=()
+    CLEAR_PATHS=()
+    unset -f preflight backup build verify after_switch failed after_rollback cache
+    # shellcheck source=/dev/null
+    . "$1" > /dev/null
+    printf '\nloaded'
+}
+
 # Reads deploy.conf of a release: SHARED and the step functions.
 load_conf() {
-    local clashes
+    local problem clashes
     [ -f "$1/deploy.conf" ] || fail "$DEPLOY_BRANCH has no deploy.conf" "add one to the repo, see README.md#deployconf"
+
+    problem="$(conf_problem "$1/deploy.conf")"
+    if [ -n "$problem" ]; then
+        # All that bash said, when it is more than the line in the error.
+        [ "$problem" = "${problem%%$'\n'*}" ] || show_git_error "$problem"
+        fail "deploy.conf does not load: ${problem%%$'\n'*}"
+    fi
 
     clashes="$(conf_clashes "$1/deploy.conf")"
     [ -z "$clashes" ] \
@@ -2738,11 +2782,53 @@ follow_branch() {
     fi
 }
 
-# Prints what git said ($1), redacted, as it may show the URL with its token.
+# Prints what git or bash said ($1), redacted, as it may show the URL with its token.
 show_git_error() {
     [ -n "$1" ] || return 0
     mute_known_failure
     redact "$1" | sed 's/^/    /' >&2
+}
+
+# True when the repo answers and has ref $1, false when it answers without it. Fails the run when
+# the repo does not answer: that is an outage, not a wrong name.
+repo_has() {
+    local refs
+
+    if ! refs="$(git ls-remote "$REPO_URL" "$1" 2>&1)"; then
+        show_git_error "$refs"
+        fail "could not read $REPO_URL" "$(clone_hint)"
+    fi
+
+    # The exact name, as one with * can match many. ssh may add warnings of its own.
+    printf '%s\n' "$refs" | cut -f2 | grep -xF -- "$1" > /dev/null
+}
+
+# Stops with error $1: the name given with --ref, --branch or --pr is not in the repo.
+no_such_name() {
+    WRONG_NAME=1
+    fail "$1"
+}
+
+# A repo that answers but has no DEPLOY_BRANCH is another problem than an outage, so cron tells both.
+NO_BRANCH_STAGE="branch not found"
+
+# After a failed clone: stops with that cause when it is the one. $1 is 1 when the branch was looked
+# up and is not there; with --force ($2 is 1) it was not looked up yet. Not before the clone, as git
+# clones a tag in DEPLOY_BRANCH too.
+refuse_gone_branch() {
+    local refs
+
+    # A lookup that fails is the outage that failed the clone, so the clone error stays.
+    [ "$1" -eq 1 ] || { [ "$2" -eq 1 ] && refs="$(git ls-remote "$REPO_URL" "$(branch_ref)" 2>/dev/null)" && [ -z "$refs" ]; } \
+        || return 0
+    STAGE="$NO_BRANCH_STAGE"
+
+    if [ -n "$SLOT_BRANCH" ]; then
+        fail "no $([ -n "$SLOT_PR" ] || printf 'branch ')$(branch_label) in the repo" \
+            "deploy $PROJECT --branch <name>, or deploy $PROJECT free"
+    fi
+
+    fail "no branch $DEPLOY_BRANCH in the repo" "check DEPLOY_BRANCH in $PROJECTS_DIR/${PROJECT%%@*}.env"
 }
 
 # Options: --ref <tag, branch or sha> deploys that instead of the newest commit of DEPLOY_BRANCH;
@@ -2823,10 +2909,7 @@ deploy() {
     fi
 
     if [ -n "$branch" ]; then
-        # Exactly one ref, so a name with * cannot match many.
-        [ "$branch" = "${branch#-}" ] \
-            && [ "$(git ls-remote "$REPO_URL" "refs/heads/$branch" 2>/dev/null | cut -f2)" = "refs/heads/$branch" ] \
-            || fail "no branch $branch in the repo"
+        repo_has "refs/heads/$branch" || no_such_name "no branch $branch in the repo"
         DEPLOY_BRANCH="$branch"
         SLOT_BRANCH="$branch"
         SLOT_PR=""
@@ -2834,8 +2917,8 @@ deploy() {
     fi
 
     if [ -n "$pr" ]; then
-        [ "$(git ls-remote "$REPO_URL" "refs/pull/$pr/head" 2>/dev/null | cut -f2)" = "refs/pull/$pr/head" ] \
-            || fail "no pull request #$pr in the repo (no refs/pull/$pr/head)"
+        repo_has "refs/pull/$pr/head" \
+            || no_such_name "no pull request #$pr in the repo (no refs/pull/$pr/head)"
         DEPLOY_BRANCH="pr/$pr"
         SLOT_BRANCH="pr/$pr"
         SLOT_PR="$pr"
@@ -2844,13 +2927,15 @@ deploy() {
 
     DEPLOY_REF="${ref:-$DEPLOY_BRANCH}"
 
-    local stamp sha live_sha="" tip err subject forced reason
+    local stamp sha live_sha="" tip err subject forced reason name found=0 gone=0
 
     [ -z "$PREVIOUS_RELEASE" ] || live_sha="$(git -C "$DEPLOY_BASE/current" rev-parse HEAD 2>/dev/null || true)"
 
     # Like Deployer's check_remote: an empty release would only push a good one out.
     if [ -z "$ref" ] && [ "$force" -eq 0 ]; then
-        tip="$(git ls-remote "$REPO_URL" "$(branch_ref)" 2>/dev/null | cut -f1)" || true
+        if tip="$(git ls-remote "$REPO_URL" "$(branch_ref)" 2>/dev/null | cut -f1)"; then
+            [ -n "$tip" ] || gone=1
+        fi
 
         if [ -n "$live_sha" ] && [ "$tip" = "$live_sha" ]; then
             follow_branch "$follows"
@@ -2896,12 +2981,14 @@ deploy() {
         if ! err="$({ git clone --quiet --no-checkout --filter=blob:none "$REPO_URL" "$DEPLOY_BASE/releases/.building-$stamp" \
             && git -C "$DEPLOY_BASE/releases/.building-$stamp" fetch --quiet origin "$(branch_ref)" \
             && git -C "$DEPLOY_BASE/releases/.building-$stamp" checkout --quiet --detach FETCH_HEAD; } 2>&1)"; then
+            refuse_gone_branch "$gone" "$force"
             show_git_error "$err"
             fail "could not fetch PR #$SLOT_PR from $REPO_URL" "$(clone_hint)"
         fi
     elif [ -z "$ref" ]; then
         # Git may print the URL with its token, so its errors are shown redacted.
         if ! err="$(git clone --quiet --depth 1 --branch "$DEPLOY_BRANCH" "$REPO_URL" "$DEPLOY_BASE/releases/.building-$stamp" 2>&1)"; then
+            refuse_gone_branch "$gone" "$force"
             show_git_error "$err"
             fail "could not clone $REPO_URL" "$(clone_hint)"
         fi
@@ -2911,9 +2998,19 @@ deploy() {
             show_git_error "$err"
             fail "could not clone $REPO_URL" "$(clone_hint)"
         fi
-        git -C "$DEPLOY_BASE/releases/.building-$stamp" checkout --quiet --detach "$ref" 2>/dev/null \
-            || git -C "$DEPLOY_BASE/releases/.building-$stamp" checkout --quiet --detach "origin/$ref" 2>/dev/null \
-            || fail "no tag, branch or commit $ref in the repo"
+        for name in "$ref" "origin/$ref"; do
+            if err="$(git -C "$DEPLOY_BASE/releases/.building-$stamp" checkout --quiet --detach "$name" 2>&1)"; then
+                found=1
+                break
+            fi
+
+            # The name is there, so the checkout could not get the files: an outage or a full disk.
+            if git -C "$DEPLOY_BASE/releases/.building-$stamp" rev-parse --quiet --verify "$name^{commit}" > /dev/null 2>&1; then
+                show_git_error "$err"
+                fail "could not check out $ref from $REPO_URL" "$(clone_hint)"
+            fi
+        done
+        [ "$found" -eq 1 ] || no_such_name "no tag, branch or commit $ref in the repo"
 
         if [ "$force" -eq 0 ] && [ -n "$live_sha" ] \
             && [ "$(git -C "$DEPLOY_BASE/releases/.building-$stamp" rev-parse HEAD)" = "$live_sha" ]; then
@@ -2963,7 +3060,9 @@ deploy() {
     # The project sends this as the X-App-Version header.
     printf '%s\n' "$NEW_RELEASE" > "$RELEASE_DIR/RELEASE"
 
+    STAGE=deploy.conf
     load_conf "$RELEASE_DIR"
+    STAGE=clone
     check_shared_paths ${SHARED[@]+"${SHARED[@]}"}
     clear_paths
     link_shared
@@ -3016,8 +3115,9 @@ deploy() {
     log_event deploy "$NEW_RELEASE" ok
     ACTION=""
 
-    # A --ref says nothing about a branch tip that failed.
-    if read_failure && { [ -z "$ref" ] || [ "$FAILURE_SHA" = - ] || [ "$FAILURE_SHA" = "$DEPLOY_SHA" ]; }; then
+    # A --ref says nothing about a branch that is gone or a branch tip that failed.
+    if read_failure && { [ -z "$ref" ] || [ "$FAILURE_SHA" = "$DEPLOY_SHA" ] \
+        || { [ "$FAILURE_SHA" = - ] && [ "$FAILURE_RESULT" != "failed: $NO_BRANCH_STAGE" ]; }; }; then
         if [ "$NOTIFY_ON" != all ]; then
             failure_over
         elif [ "$NOTIFY_FAILED" -eq 0 ]; then
@@ -3095,7 +3195,7 @@ show_rollback_plan() {
 }
 
 rollback() {
-    local name="" arg live target note sha dry_run=0
+    local name="" arg live target note sha problem dry_run=0
 
     for arg in "$@"; do
         case "$arg" in
@@ -3175,7 +3275,11 @@ rollback() {
     export RELEASE_DIR RELEASE_NAME
 
     if [ -f "$RELEASE_DIR/deploy.conf" ]; then
-        if [ -n "$(conf_clashes "$RELEASE_DIR/deploy.conf")" ]; then
+        problem="$(conf_problem "$RELEASE_DIR/deploy.conf")"
+
+        if [ -n "$problem" ]; then
+            warn "not running after_rollback: deploy.conf of $target does not load: ${problem%%$'\n'*}"
+        elif [ -n "$(conf_clashes "$RELEASE_DIR/deploy.conf")" ]; then
             warn "not running after_rollback: deploy.conf of $target uses names of the engine"
         else
             load_conf "$RELEASE_DIR"

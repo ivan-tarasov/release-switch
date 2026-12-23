@@ -75,6 +75,13 @@ LIMIT_FD=0
 # The last fail() message, for the alert.
 FAIL_MESSAGE=""
 
+# The last deploy failure, set by read_failure.
+FAILURE_RESULT=""
+FAILURE_SHA=""
+FAILURE_SENT=""
+FAILURE_RELEASE=""
+FAILURE_MESSAGE=""
+
 # Set to 1 by notify when an alert could not be sent.
 NOTIFY_FAILED=0
 
@@ -230,6 +237,8 @@ warn() {
 
 # Stops with error $1. $2, if set, is the next thing to try; it stays out of FAIL_MESSAGE (alerts).
 fail() {
+    # Not inside a step: what that prints is kept for the person who reads it later.
+    [ -n "$STEP_LOG" ] || mute_known_failure
     FAIL_MESSAGE="$(redact "$1")"
     error_line "$FAIL_MESSAGE"
     [ -z "${2:-}" ] || hint_line "$(redact "$2")"
@@ -966,10 +975,13 @@ on_exit() {
     [ -z "$OPCACHE_FILE" ] || rm -f "$OPCACHE_FILE"
 
     if [ "$status" -ne 0 ] && [ -n "$ACTION" ]; then
-        log_event "$ACTION" "$LOG_RELEASE" "failed: $STAGE"
-
-        # Under the lock only, so they never pile up while deploys keep failing.
-        [ "$ACTION" != deploy ] || [ -z "$LOCK_DIR" ] || prune_failed
+        if [ "$ACTION" = deploy ]; then
+            record_failure
+            # Under the lock only, so they never pile up while deploys keep failing.
+            [ -z "$LOCK_DIR" ] || prune_failed
+        else
+            log_event "$ACTION" "$LOG_RELEASE" "failed: $STAGE"
+        fi
     fi
 
     release_lock_break
@@ -1279,6 +1291,118 @@ skip_reason() {
     done < "$file"
 
     return 1
+}
+
+# The last deploy failure, so cron tells each problem once. One line: "<result> TAB <full sha, or -
+# when it failed before the clone> TAB <sent, unsent or late> TAB <release or -> TAB <message>".
+# Unsent: the alert could not be sent, so the next run sends it again. Late: the same, but an
+# earlier problem was told and is not over yet, so "ok again" is still due.
+FAILURE_FILE=".deploy-failed"
+
+# Reads it into the FAILURE_* variables. Fails when there is none.
+read_failure() {
+    FAILURE_RESULT=""
+    [ -f "$DEPLOY_BASE/$FAILURE_FILE" ] || return 1
+    IFS=$'\t' read -r FAILURE_RESULT FAILURE_SHA FAILURE_SENT FAILURE_RELEASE FAILURE_MESSAGE \
+        2>/dev/null < "$DEPLOY_BASE/$FAILURE_FILE" || true
+    [ -n "$FAILURE_RESULT" ]
+}
+
+# Writes result $1, sha $2, sent, unsent or late $3, release $4 and message $5. When that fails, the old
+# state goes too, so the next run alerts again rather than stay silent.
+write_failure() {
+    local file="$DEPLOY_BASE/$FAILURE_FILE"
+
+    if ! printf '%s\t%s\t%s\t%s\t%s\n' "$1" "${2:--}" "$3" "${4:--}" "${5//[$'\t\n']/ }" 2>/dev/null > "$file.tmp" \
+        || ! mv "$file.tmp" "$file" 2>/dev/null; then
+        rm -f "$file.tmp" "$file" 2>/dev/null || true
+        warn "could not write $file; the next run may alert again"
+    fi
+}
+
+# True when the last run failed the same way as this one: same stage, same commit. A failure after
+# the switch is always news.
+is_known_failure() {
+    [ "$SWITCHED" -eq 0 ] && read_failure \
+        && [ "$FAILURE_RESULT" = "failed: $STAGE" ] && [ "$FAILURE_SHA" = "${DEPLOY_SHA:--}" ]
+}
+
+# Logs and alerts a failed deploy, once per problem. The state says sent only after the alert is.
+record_failure() {
+    local sent=sent
+
+    if is_known_failure; then
+        resend_failure
+
+        return 0
+    fi
+
+    NOTIFY_FAILED=0
+    log_event deploy "$LOG_RELEASE" "failed: $STAGE"
+
+    if [ "$NOTIFY_FAILED" -eq 1 ]; then
+        sent=late
+        read_failure && [ "$FAILURE_SENT" != unsent ] || sent=unsent
+    fi
+
+    write_failure "failed: $STAGE" "$DEPLOY_SHA" "$sent" "$LOG_RELEASE" "$FAIL_MESSAGE"
+}
+
+# Sends the alert of the last failure again when it could not be sent.
+resend_failure() {
+    local status=failed
+
+    [ "$FAILURE_SENT" != sent ] || return 0
+    [[ "$FAILURE_RESULT" != *"switched back"* ]] || status="rolled back"
+    NOTIFY_FAILED=0
+    notify deploy "deploy $FAILURE_RELEASE: $FAILURE_RESULT${FAILURE_MESSAGE:+ ($FAILURE_MESSAGE)}" "$status" "${FAILURE_RELEASE#-}"
+    [ "$NOTIFY_FAILED" -eq 0 ] || return 0
+    write_failure "$FAILURE_RESULT" "$FAILURE_SHA" sent "$FAILURE_RELEASE" "$FAILURE_MESSAGE"
+}
+
+# In a --quiet run without a terminal or --force (cron), a failure that was already told prints
+# nothing, so cron does not mail it on every run. The exit code stays.
+mute_known_failure() {
+    if [ "$ACTION" = deploy ] && [ "$QUIET" -eq 1 ] && [ "$DEPLOY_FORCED" -eq 0 ] && ! is_terminal && is_known_failure && [ "$FAILURE_SENT" = sent ]; then
+        exec 2> /dev/null
+    fi
+}
+
+# The last failure is over: says so once, if it was ever told, and forgets it. $1 goes at the end
+# of the alert.
+failure_over() {
+    NOTIFY_FAILED=0
+    [ "$FAILURE_SENT" = unsent ] || notify deploy "deploy ok again (was $FAILURE_RESULT)${1:-}" ok "$(current_release)"
+    [ "$NOTIFY_FAILED" -eq 0 ] || return 0
+    forget_failure
+}
+
+forget_failure() {
+    rm -f "$DEPLOY_BASE/$FAILURE_FILE" 2>/dev/null || warn "could not remove $DEPLOY_BASE/$FAILURE_FILE"
+}
+
+# After a run with nothing to build. $1 is the branch tip, $2 the reason it is skipped, if it is.
+settle_failure() {
+    read_failure || return 0
+
+    if [ "$FAILURE_SHA" = "$1" ]; then
+        # Still the problem while the tip is skipped, or live although it failed after the switch.
+        if [ -n "$2" ] || [[ "$FAILURE_RESULT" == "failed: check"* ]] || [ "$FAILURE_RESULT" = "failed: switch" ]; then
+            resend_failure
+
+            return 0
+        fi
+    fi
+
+    if [ -z "$2" ]; then
+        failure_over
+    else
+        failure_over "; ${1:0:7} $2 and stays skipped"
+        # Its own failure was told before, so a later good deploy says that one is over.
+        if [ "$NOTIFY_FAILED" -eq 0 ] && [ "$2" != "was rolled back" ]; then
+            write_failure "$2" "$1" sent "" ""
+        fi
+    fi
 }
 
 # The newest release older than the given one that is not marked bad, or nothing.
@@ -1816,7 +1940,10 @@ run_step() {
     RUN_STATUS="$status"
 
     if [ -n "$STEP_LOG" ]; then
-        [ "$status" -eq 0 ] || cat "$STEP_LOG" >&2
+        if [ "$status" -ne 0 ]; then
+            mute_known_failure
+            cat "$STEP_LOG" >&2
+        fi
         rm -f "$STEP_LOG"
         STEP_LOG=""
     fi
@@ -2561,6 +2688,13 @@ follow_branch() {
     fi
 }
 
+# Prints what git said ($1), redacted, as it may show the URL with its token.
+show_git_error() {
+    [ -n "$1" ] || return 0
+    mute_known_failure
+    redact "$1" | sed 's/^/    /' >&2
+}
+
 # Options: --ref <tag, branch or sha> deploys that instead of the newest commit of DEPLOY_BRANCH;
 # --force builds even when that commit is already live; --no-wait does not wait for a release tag.
 # On a staging slot, --branch <name> sets the branch the slot follows and deploys it; --pr <number>
@@ -2670,6 +2804,7 @@ deploy() {
 
         if [ -n "$live_sha" ] && [ "$tip" = "$live_sha" ]; then
             follow_branch "$follows"
+            settle_failure "$tip" ""
             say "Nothing new on $(branch_label): $PREVIOUS_RELEASE already runs ${tip:0:7}"
             say "To build it again anyway: deploy ${PROJECT:+$PROJECT }--force"
 
@@ -2678,6 +2813,7 @@ deploy() {
 
         # A commit that broke the site or was rolled back is not built again by every cron run.
         if reason="$(skip_reason "$tip")"; then
+            settle_failure "$tip" "$reason"
             say "${tip:0:7} $reason; push a fix, or deploy ${PROJECT:+$PROJECT }--force"
 
             return
@@ -2708,19 +2844,19 @@ deploy() {
         if ! err="$({ git clone --quiet --no-checkout --filter=blob:none "$REPO_URL" "$DEPLOY_BASE/releases/.building-$stamp" \
             && git -C "$DEPLOY_BASE/releases/.building-$stamp" fetch --quiet origin "$(branch_ref)" \
             && git -C "$DEPLOY_BASE/releases/.building-$stamp" checkout --quiet --detach FETCH_HEAD; } 2>&1)"; then
-            [ -z "$err" ] || redact "$err" | sed 's/^/    /' >&2
+            show_git_error "$err"
             fail "could not fetch PR #$SLOT_PR from $REPO_URL" "$(clone_hint)"
         fi
     elif [ -z "$ref" ]; then
         # Git may print the URL with its token, so its errors are shown redacted.
         if ! err="$(git clone --quiet --depth 1 --branch "$DEPLOY_BRANCH" "$REPO_URL" "$DEPLOY_BASE/releases/.building-$stamp" 2>&1)"; then
-            [ -z "$err" ] || redact "$err" | sed 's/^/    /' >&2
+            show_git_error "$err"
             fail "could not clone $REPO_URL" "$(clone_hint)"
         fi
     else
         # Any tag, branch or commit: the whole history, with file contents fetched on checkout.
         if ! err="$(git clone --quiet --no-checkout --filter=blob:none "$REPO_URL" "$DEPLOY_BASE/releases/.building-$stamp" 2>&1)"; then
-            [ -z "$err" ] || redact "$err" | sed 's/^/    /' >&2
+            show_git_error "$err"
             fail "could not clone $REPO_URL" "$(clone_hint)"
         fi
         git -C "$DEPLOY_BASE/releases/.building-$stamp" checkout --quiet --detach "$ref" 2>/dev/null \
@@ -2823,8 +2959,20 @@ deploy() {
     prune
     # Only the branch tip: after a --ref back to an older release the tip may still be broken.
     [ -n "$ref" ] || rm -f "$DEPLOY_BASE/$SKIP_FILE" 2>/dev/null || warn "could not remove $DEPLOY_BASE/$SKIP_FILE"
+    NOTIFY_FAILED=0
     log_event deploy "$NEW_RELEASE" ok
     ACTION=""
+
+    # A --ref says nothing about a branch tip that failed.
+    if read_failure && { [ -z "$ref" ] || [ "$FAILURE_SHA" = - ] || [ "$FAILURE_SHA" = "$DEPLOY_SHA" ]; }; then
+        if [ "$NOTIFY_ON" != all ]; then
+            failure_over
+        elif [ "$NOTIFY_FAILED" -eq 0 ]; then
+            # The alert of the good deploy said it.
+            forget_failure
+        fi
+    fi
+
     say "Deployed ${PREVIOUS_RELEASE:+$(release_version "$PREVIOUS_RELEASE") → }$(release_version "$NEW_RELEASE")"
 }
 

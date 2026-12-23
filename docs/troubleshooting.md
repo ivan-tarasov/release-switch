@@ -117,6 +117,13 @@ before the switch (`build`, `verify`) are not remembered, so a flaky network onl
 The list lives in `<base>/.skip-commits`, one line per commit (full sha, reason, release), newest
 first, up to 10; a staging slot has its own in its own base folder.
 
+## A deploy on cron fails, but alerts only once
+
+Cron tells a deploy failure once: the next runs that fail at the same stage with the same commit send
+no alert, write no log line and, with `--quiet`, print nothing. They still exit with 1. Run
+`deploy example` by hand to see the whole error. `deploy ok again (was failed: clone)` says the
+problem is over. To be told again, remove `<base>/.deploy-failed`.
+
 ## Cannot clone or fetch the repo
 
 ```
@@ -199,7 +206,7 @@ deploy: disk: 2.3G used of 2.0G, 40.1G free, over DISK_LIMIT (2G); prune after t
 
 The first is an error: a deploy that has something to build stops before it clones when free space is
 under `MIN_FREE_MB`, and `log` shows it as `failed: free space`. With nothing new a deploy does not
-look at the disk; `check` does. Run `deploy example prune --dry-run` to see what `prune` would free, then
+look at the disk; `check` does. On cron it alerts once, and once more when a deploy works again. Run `deploy example prune --dry-run` to see what `prune` would free, then
 `deploy example prune` to remove failed releases, unfinished builds and releases past
 `KEEP_RELEASES` (`--keep 2` keeps the fewest). If that is
 not enough, free space elsewhere, or lower `MIN_FREE_MB` (`0` turns it off). The second is a warning: the

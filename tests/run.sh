@@ -1398,7 +1398,8 @@ grep -qE "^deploy\|fixture: deploy [0-9-]+.*: failed: build \(build failed; its 
 NOTIFY_CMD="$alert_cmd" deploy fixture --force > /dev/null 2> "$WORK/nolog.log" \
     || fail "an unwritable deploy.log failed a good deploy"
 serves "$(live_release)" || fail "the site does not serve the release deployed with an unwritable deploy.log"
-[ "$(wc -l < "$ALERTS" | tr -d ' ')" = 1 ] || fail "a good deploy with an unwritable deploy.log sent an alert"
+[ "$(tail -n +2 "$ALERTS")" = "deploy|fixture: deploy ok again (was failed: build)" ] \
+    || fail "a good deploy with an unwritable deploy.log did not send one ok again"
 rmdir "$BASE/deploy.log"
 mv "$WORK/deploy.log.kept" "$BASE/deploy.log"
 check "with an unwritable deploy.log, a failed deploy still alerts and frees the lock, and a good deploy passes"
@@ -4788,6 +4789,106 @@ failed="$(cd "$CRON_BASE/releases" && echo .failed-*)"
 [[ "$failed" == .failed-2*-"$(git -C "$CRON_REPO" rev-parse --short develop)" ]] && [[ "$failed" != *" "* ]] \
     || fail "a failed check did not leave only its own failed release: $failed"
 check "a failed build and a failed check each leave only the newest .failed-* release"
+
+step "Cron: each problem alerts once, and once when it is over"
+REPO="$CRON_REPO" commit "cron alerts"
+cron_run
+cron_reset
+REPO="$CRON_REPO" commit "cron alerts, low space"
+MIN_FREE_MB=999999999 cron_run
+cron_expect 1 loud 1 1 "low free space, run 1"
+MIN_FREE_MB=999999999 cron_run
+cron_expect 1 silent 1 1 "low free space, run 2"
+# Without --quiet the whole error shows, whatever was told before.
+code=0
+MIN_FREE_MB=999999999 NOTIFY_CMD="$cron_alert" deploy cron > /dev/null 2> "$WORK/cron.err" || code=$?
+[ "$code" = 1 ] || fail "a deploy with low free space exited with $code"
+grep -q "under MIN_FREE_MB" "$WORK/cron.err" || fail "a run without --quiet hides a known error"
+grep -q "^Try: " "$WORK/cron.err" || fail "a run without --quiet hides the hint of a known error"
+[ "$(grep -c "^deploy|" "$ALERTS")" = 1 ] || fail "a run without --quiet alerted again"
+cron_run
+cron_expect 0 silent 2 2 "enough space again"
+[ "$(tail -n1 "$ALERTS")" = "deploy|ok|cron: deploy ok again (was failed: free space)" ] || fail "no ok again: $(cat "$ALERTS")"
+
+cron_reset
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 1 1 "an unreachable repo, run 1"
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 silent 1 1 "an unreachable repo, run 2"
+# Another stage is another problem.
+MIN_FREE_MB=999999999 REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 2 2 "low free space after an unreachable repo"
+cron_run
+cron_expect 0 silent 3 2 "the repo is back"
+cron_run
+cron_expect 0 silent 3 2 "nothing new after the repo is back"
+[ "$(grep -c "ok again" "$ALERTS")" = 1 ] || fail "ok again was not sent once: $(cat "$ALERTS")"
+
+# One good deploy, one alert, also with NOTIFY_ON=all.
+cron_reset
+REPO="$CRON_REPO" commit "cron all"
+MIN_FREE_MB=999999999 cron_run
+NOTIFY_ON=all cron_run
+[ "$CRON_CODE $(grep -c "^deploy|" "$ALERTS")" = "0 2" ] || fail "not one alert for a good deploy with NOTIFY_ON=all: $(cat "$ALERTS")"
+! grep -q "ok again" "$ALERTS" || fail "a good deploy with NOTIFY_ON=all sent two alerts"
+cron_run
+[ "$(grep -c "^deploy|" "$ALERTS")" = 2 ] || fail "nothing new after NOTIFY_ON=all alerted: $(cat "$ALERTS")"
+check "low space, an unreachable repo: one alert, one log line, one ok again; a run without --quiet shows the error"
+
+step "Cron: an alert that could not be sent goes out on the next run"
+cron_reset
+NOTIFY_CMD="exit 3" REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 0 1 "an alert that fails"
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 1 1 "the run after an alert that failed"
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 silent 1 1 "the run after that"
+grep -q "^deploy|failed|cron: deploy -: failed: clone (could not clone " "$ALERTS" || fail "the late alert misses its cause: $(cat "$ALERTS")"
+NOTIFY_CMD="exit 3" cron_run
+cron_run
+cron_run
+cron_expect 0 silent 2 1 "an ok again that failed once"
+# A problem that was never told needs no ok again; one told before the late alert does.
+NOTIFY_CMD="exit 3" REPO_URL="file://$CRON/nope.git" cron_run
+cron_run
+cron_expect 0 silent 2 2 "a problem that was over before it was told"
+REPO="$CRON_REPO" commit "cron late alert"
+REPO_URL="file://$CRON/nope.git" cron_run
+MIN_FREE_MB=999999999 NOTIFY_CMD="exit 3" cron_run
+cron_run
+cron_expect 0 silent 4 5 "a told problem, then one that was not"
+# A state that cannot be written: too many alerts, never none.
+mkdir "$CRON_BASE/.deploy-failed.tmp"
+REPO_URL="file://$CRON/nope.git" cron_run
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 6 7 "a state that cannot be written"
+rmdir "$CRON_BASE/.deploy-failed.tmp"
+check "a failure and an ok again are sent again, but no ok again for a problem never told; a state that cannot be written alerts on every run"
+
+step "Cron: a failed check always alerts, and is over with the next good commit"
+cron_reset
+REPO="$CRON_REPO" commit "cron check"
+CHECK_URL="http://127.0.0.1:$PORT/missing" CHECK_WAIT=1 cron_run
+cron_expect 1 loud 1 1 "a failed check"
+next_second
+if CHECK_URL="http://127.0.0.1:$PORT/missing" CHECK_WAIT=1 NOTIFY_CMD="$cron_alert" deploy cron --force --quiet > /dev/null 2>&1; then
+    fail "a deploy with a failing check succeeded"
+fi
+[ "$(grep -c "^deploy|rolled back|" "$ALERTS")" = 2 ] || fail "a second failed check did not alert"
+cron_run
+cron_expect 0 silent 2 2 "a commit skipped after its check"
+# The repo goes away and comes back while the tip is skipped.
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_run
+grep -q "^deploy|ok|cron: deploy ok again (was failed: clone); [0-9a-f]* failed its check and stays skipped$" "$ALERTS" \
+    || fail "ok again does not say the tip stays skipped: $(cat "$ALERTS")"
+cron_run
+cron_expect 0 silent 4 3 "a skipped commit after the repo is back"
+REPO="$CRON_REPO" commit "cron check fixed"
+cron_run
+cron_expect 0 silent 5 4 "a good commit after a failed check"
+[ "$(tail -n1 "$ALERTS")" = "deploy|ok|cron: deploy ok again (was failed its check)" ] || fail "no ok again after the check: $(cat "$ALERTS")"
+check "both failed checks alerted; ok again came with the next good commit"
 
 rm -rf "${CRON:?}" "$WORK/projects/cron.env"
 

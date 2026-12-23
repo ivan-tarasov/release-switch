@@ -157,6 +157,7 @@ Each project has a base folder on the server:
   current -> releases/<name>                      the live release; the web server serves current/public
   deploy.log                                      one line per deploy and rollback, with the result
   deploy-failed.log                               the output of the last step that failed
+  .deploy-failed                                  the last deploy failure, so cron alerts once (see [Alerts](#alerts))
   .skip-commits                                   commits a plain deploy skips (see step 3 below)
 ```
 
@@ -432,7 +433,8 @@ ignores `--quiet`.
 Two refusals print nothing with `--quiet`, so cron does not mail every 10 minutes during a planned
 freeze or a long manual deploy: a frozen project (deploy, rollback), and a lock held by another run
 that is still alive (deploy, rollback, `down`, `up`, `cache`, `prune`, `free`, `copy-from`). The exit code
-stays 1. Both still show in `status` and `check`. A stale lock, a lock with no owner, a stale lock
+stays 1. So does a deploy that fails the same way as the last run (see [Alerts](#alerts)), when no
+terminal is there; without `--quiet`, or with `--force`, the whole error always shows. A freeze and a lock still show in `status` and `check`. A stale lock, a lock with no owner, a stale lock
 removal that stopped half way and a base folder that cannot be written still print: they need a
 person.
 
@@ -811,6 +813,15 @@ With `NOTIFY_URL` or `NOTIFY_CMD` set, the engine sends an alert when a deploy o
 when a rollback runs, and when the result of `check` changes (once when it fails, once when it is
 ok again, so a cron check does not repeat itself). An alert that cannot be sent only warns; a
 `check` alert that cannot be sent goes out again on the next run.
+
+A deploy that keeps failing on cron tells each problem once: one alert and one log line when the
+stage or the commit changes, nothing while they stay the same, and one `deploy ok again` when a
+deploy works or has nothing to build. With `NOTIFY_ON=all` the alert of the good deploy says it. A
+failed site check and a rollback always alert. Like for `check`, an alert that cannot be sent goes
+out again on the next run; a problem that was over before its alert went out sends no `ok again`. The
+last failure is in `<base>/.deploy-failed`; when that file cannot be
+written, each run alerts.
+
 The alert goes out even when `deploy.log` cannot be written (a full or read-only disk). A missing
 base folder is a `check` problem too; `check` never makes the folder, and keeps its state in
 `projects/.<project>.check-failed` until the folder is back.
@@ -825,7 +836,7 @@ anything else, like local mail:
 NOTIFY_CMD='printf "%s\n" "$NOTIFY_TEXT" | mail -s "deploy alert" you@example.com'
 ```
 
-`NOTIFY_URL` gets JSON like this. `status` is `ok`, `failed`, `rolled back` (a rollback, or a deploy
+`NOTIFY_URL` gets JSON like this. `status` is `ok` (also for `ok again`), `failed`, `rolled back` (a rollback, or a deploy
 whose check failed and switched back), `problem` (a failed `check`) or `test` (the test alert of
 `check --setup`). `commits` lists up to 20 commits the deploy ships, newest first, with full shas,
 and is empty when unknown. `check` alerts only fill `project`, `event`, `status`, `release` (the

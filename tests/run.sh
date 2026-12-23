@@ -4890,6 +4890,98 @@ cron_expect 0 silent 5 4 "a good commit after a failed check"
 [ "$(tail -n1 "$ALERTS")" = "deploy|ok|cron: deploy ok again (was failed its check)" ] || fail "no ok again after the check: $(cat "$ALERTS")"
 check "both failed checks alerted; ok again came with the next good commit"
 
+step "Cron: a commit that fails its build is tried 3 times, then skipped"
+cron_run
+rm -rf "${CRON_BASE:?}/shared/backups"
+printf 'good\n' > "$CRON_BASE/shared/data/db"
+live="$(cron_live)"
+REPO="$CRON_REPO" commit "cron broken"
+broken="$(git -C "$CRON_REPO" rev-parse develop)"
+# An unreachable repo is not a try.
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_reset
+FIXTURE_FAIL_BUILD=1 cron_run
+cron_expect 1 loud 1 1 "a failing build, run 1"
+FIXTURE_FAIL_BUILD=1 cron_run
+cron_expect 1 silent 1 1 "a failing build, run 2"
+FIXTURE_FAIL_BUILD=1 NOTIFY_CMD="exit 3" cron_run
+cron_expect 1 loud 1 2 "a failing build, run 3"
+grep -qxF "deploy: plain deploys skip ${broken:0:7} now; push a fix, or deploy cron --force" "$WORK/cron.err" \
+    || fail "the 3rd try does not say the commit is skipped now"
+# The commit is skipped, and still the alert that failed goes out.
+FIXTURE_FAIL_BUILD=1 cron_run
+cron_expect 0 silent 2 2 "a failing build, run 4"
+grep -q "^deploy|failed|cron: deploy .*: failed: build, gave up after 3 tries (build failed; .*; plain deploys skip ${broken:0:7} now; push a fix, or deploy cron --force)$" "$ALERTS" \
+    || fail "no alert that says cron gave up: $(cat "$ALERTS")"
+FIXTURE_FAIL_BUILD=1 cron_run
+cron_expect 0 silent 2 2 "a failing build, run 5"
+[ "$(cron_live)" = "$live" ] || fail "a failing build switched"
+backups=("$CRON_BASE"/shared/backups/*)
+[ "${#backups[@]}" = 3 ] || fail "backup() ran ${#backups[@]} times, not 3"
+[ "$(cat "${backups[0]}")" = good ] || fail "the backup from before the first try is gone"
+deploy cron > "$WORK/cron.out"
+[ "$(cat "$WORK/cron.out")" = "==> ${broken:0:7} failed 3 times at build; push a fix, or deploy cron --force" ] \
+    || fail "a plain deploy does not say why it skips: $(cat "$WORK/cron.out")"
+deploy cron status > "$WORK/cron.out"
+grep -q "^Skips:     ${broken:0:7} failed 3 times at build (.*); push a fix, or deploy cron --force$" "$WORK/cron.out" \
+    || fail "status does not show the skipped commit"
+deploy status --all > "$WORK/cron.out" || true
+grep -q "^cron .*tip ${broken:0:7} failed 3 times at build" "$WORK/cron.out" || fail "status --all does not note the skipped tip"
+check "3 builds, 3 backups with the good one kept, one alert for the failure and one for giving up"
+
+step "Cron: --force and a new commit try again; a good deploy clears the count"
+next_second
+if FIXTURE_FAIL_BUILD=1 NOTIFY_CMD="$cron_alert" deploy cron --force > /dev/null 2> "$WORK/cron.err"; then
+    fail "--force with a failing build succeeded"
+fi
+grep -q "build failed" "$WORK/cron.err" || fail "--force did not build the skipped commit"
+cron_run
+cron_expect 0 silent 2 2 "a skipped commit after a failed --force"
+next_second
+NOTIFY_CMD="$cron_alert" deploy cron --force > /dev/null || fail "--force with a good build failed"
+[ "$(cron_live)" != "$live" ] || fail "--force did not switch"
+[ "$(tail -n1 "$ALERTS")" = "deploy|ok|cron: deploy ok again (was failed: build, gave up after 3 tries)" ] \
+    || fail "no ok again after --force: $(cat "$ALERTS")"
+[ ! -e "$CRON_BASE/.skip-commits" ] && [ ! -e "$CRON_BASE/.deploy-tries" ] && [ ! -e "$CRON_BASE/.deploy-failed" ] \
+    || fail "a good deploy left the skip list, the tries or the failure"
+# A rebuild of the live commit is not counted: cron never builds that one.
+if FIXTURE_FAIL_BUILD=1 deploy cron --force > /dev/null 2>&1; then
+    fail "--force with a failing build succeeded"
+fi
+[ ! -e "$CRON_BASE/.deploy-tries" ] || fail "a rebuild of the live commit was counted"
+cron_run
+REPO="$CRON_REPO" commit "cron broken again"
+for _ in 1 2 3; do
+    FIXTURE_FAIL_BUILD=1 cron_run
+done
+grep -q "failed 3 times at build" "$CRON_BASE/.skip-commits" || fail "the second broken commit is not skipped"
+live="$(cron_live)"
+REPO="$CRON_REPO" commit "cron fixed"
+cron_reset
+cron_run
+cron_expect 0 silent 1 1 "a new commit after a skipped one"
+[ "$(cron_live)" != "$live" ] || fail "a new commit after a skipped one was not deployed"
+check "--force and a new commit build again; ok again is sent once"
+
+step "The 3 tries also stop a first deploy, and a slot counts its own"
+git -C "$CRON_REPO" branch other develop
+mkdir -p "$CRON/s1/shared/data"
+cp "$CRON_BASE/shared/.env" "$CRON/s1/shared/.env"
+printf 'good\n' > "$CRON/s1/shared/data/db"
+for _ in 1 2 3; do
+    next_second
+    if FIXTURE_FAIL_BUILD=1 deploy cron@s1 --quiet > /dev/null 2>&1; then
+        fail "a slot deploy with a failing build succeeded"
+    fi
+done
+[ ! -e "$CRON_BASE/.deploy-tries" ] && [ ! -e "$CRON_BASE/.deploy-failed" ] || fail "a slot counted its tries in production"
+FIXTURE_FAIL_BUILD=1 deploy cron@s1 > "$WORK/cron.out" || fail "a first deploy is tried a 4th time"
+grep -q "failed 3 times at build" "$WORK/cron.out" || fail "a skipped first deploy does not say why"
+# A branch named by hand is built: the slot does not follow it yet.
+deploy cron@s1 --branch other > /dev/null || fail "--branch failed on a commit that failed 3 times"
+[ "$(cat "$CRON/s1/BRANCH")" = other ] || fail "--branch did not deploy a commit that failed 3 times"
+check "a slot's first deploy stopped after 3 tries; --branch builds the commit"
+
 rm -rf "${CRON:?}" "$WORK/projects/cron.env"
 
 printf '\nAll deploy tests passed.\n'

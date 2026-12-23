@@ -74,7 +74,9 @@ migration error) can be read later. The file starts with the step, the release a
 Each failed step overwrites it; it keeps the last 100 KB, and URLs in it hide their user and
 password. `status` shows `Failed: build at <time>; its output is in <base>/deploy-failed.log` until
 the next good deploy. A slot keeps its own file in its folder. The `failed` step never overwrites
-it. Nothing was switched: the new folder is deleted and the old release stays live. Fix the step,
+it. Nothing was switched: the new folder is deleted and the old release stays live. After 3 failures
+of the same commit, plain deploys skip it (see
+[A deploy says a commit failed its check](#a-deploy-says-a-commit-failed-its-check)). Fix the step,
 or raise `STEP_TIMEOUT` in `projects/example.env` if the step is slow but fine (`0` turns the limit
 off). `check` reports a slow `health()` step as `health: ran past STEP_TIMEOUT (600 s)`.
 
@@ -102,18 +104,23 @@ with the same hint. The rollback stands; check the site.
 ```
 ==> abc1234 failed its check; push a fix, or deploy example --force
 ==> abc1234 was rolled back; push a fix, or deploy example --force
+==> abc1234 failed 3 times at build; push a fix, or deploy example --force
 ```
 
 A plain `deploy` (no `--force`, no `--ref`) found that the newest commit of the branch broke the
-site before: its site check failed and the deploy switched back, or a plain `rollback` left it.
-It builds nothing and exits with 0, like "Nothing new", so cron does not break the site every run;
+site before (its site check failed and the deploy switched back, or a plain `rollback` left it), or
+failed 3 times before the switch, in `preflight`, `backup`, `build` or `verify`.
+It builds nothing and exits with 0, like "Nothing new", so cron does not break the site, or build and
+back up for nothing, every run;
 with `--quiet` it prints nothing. `status` shows it on a `Skips:` line, and `status --all` and the
 menu note `tip abc1234 failed its check`. Push a fix: a new commit deploys as usual. To build the
 same commit again (say the cause was outside the code and is fixed), run
 `deploy example --force`, or `--ref <sha>`. A good deploy of the branch tip (plain or `--force`)
 clears the list. A good `--ref` deploy, say back to an older tag, leaves it, as the tip may still be
-broken. Failures
-before the switch (`build`, `verify`) are not remembered, so a flaky network only costs a retry.
+broken. One or two failures before the switch only cost a retry, so a flaky network does not stop a
+commit; the tries are in `<base>/.deploy-tries`. A failed clone, low disk space and Ctrl-C are not
+counted. On a slot, a branch or pull request you name (`--branch`, `--pr`, `checkout`) is built even
+after 3 failures.
 The list lives in `<base>/.skip-commits`, one line per commit (full sha, reason, release), newest
 first, up to 10; a staging slot has its own in its own base folder.
 

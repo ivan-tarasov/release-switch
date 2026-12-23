@@ -197,8 +197,9 @@ Try: deploy example prune (removes failed and old releases)
 deploy: disk: 2.3G used of 2.0G, 40.1G free, over DISK_LIMIT (2G); prune after the deploy may help
 ```
 
-The first is an error: the deploy stops before it writes anything when free space is under
-`MIN_FREE_MB`. Run `deploy example prune --dry-run` to see what `prune` would free, then
+The first is an error: a deploy that has something to build stops before it clones when free space is
+under `MIN_FREE_MB`, and `log` shows it as `failed: free space`. With nothing new a deploy does not
+look at the disk; `check` does. Run `deploy example prune --dry-run` to see what `prune` would free, then
 `deploy example prune` to remove failed releases, unfinished builds and releases past
 `KEEP_RELEASES` (`--keep 2` keeps the fewest). If that is
 not enough, free space elsewhere, or lower `MIN_FREE_MB` (`0` turns it off). The second is a warning: the

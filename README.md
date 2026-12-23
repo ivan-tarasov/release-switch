@@ -172,8 +172,8 @@ Each project has a base folder on the server:
    break the site again every run. `--force` and `--ref` build it anyway; a good deploy of the
    branch tip (plain or `--force`, not `--ref`) clears the list in `.skip-commits`. A failure before the switch (a build or `verify`
    step) adds nothing: the site never went down, and a retry may pass;
-4. clones the newest commit of the branch into `releases/.building-<stamp>`, renames it to its
-   final name with a `.building` file in it, and writes its name to `RELEASE` in the release root.
+4. stops if the disk has less than `MIN_FREE_MB` free, then clones the newest commit of the branch
+   into `releases/.building-<stamp>`, renames it to its final name with a `.building` file in it, and writes its name to `RELEASE` in the release root.
    The build runs under the final name, as Laravel caches keep absolute paths; the `.building`
    file goes right before the switch. A commit under 5 minutes old with no release tag yet, in a repo
    that has release tags, waits up to `RELEASE_WAIT` seconds for its tag (see below);
@@ -753,7 +753,7 @@ Set in `projects/<project>.env` (plain `KEY=value` lines, read by bash) or as en
 | `OPCACHE_RESET_DIR` | none | Web root inside a release, like `public`. Turns on the OPcache reset through the web after each switch (see [OPcache](#opcache)) |
 | `STEP_TIMEOUT` | `600` | Seconds a `deploy.conf` step (including `health()`, `down()`, `up()` and `cache()`) may run. A step that runs longer is stopped with all it started, and fails like any failed step. `0` for no limit |
 | `DISK_LIMIT` | none | Largest size of the base folder, like `2G`, `500M`, `1.5G` or plain bytes. `check` fails when the folder is bigger; a deploy only warns, as prune may bring it back down. On shared hosting the account quota can differ from `df`, so set it yourself. It has a cost: with it set, every `check` and `status` runs `du` over the whole base folder; without it they only read free space from `df` |
-| `MIN_FREE_MB` | `500` | Free space in MB the disk of the base folder must have. `check` fails under it, and `deploy` and `copy-from` stop before they write anything. `0` to turn it off |
+| `MIN_FREE_MB` | `500` | Free space in MB the disk of the base folder must have. `check` fails under it, and `copy-from` and a `deploy` with something to build stop before they write anything. `0` to turn it off |
 | `BACKUP_DIR` | `shared/backups` | Folder the site writes its backups to. A relative path is under the base folder. `status` shows its newest file, when the folder exists (see [Backups](#backups)) |
 | `BACKUP_MAX_AGE` | none | Hours the newest file in `BACKUP_DIR` may be old. With it set, `check` fails when that file is older, or empty, or when there is none. Off when empty |
 | `MIGRATIONS_DIR` | `database/migrations` | Migrations folder inside a release. Before a rollback switches, it warns when the target lacks files the live release has there, as data is not reverted. A hint only: it never stops the rollback. Empty to turn it off |

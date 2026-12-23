@@ -849,6 +849,7 @@ acquire_lock() {
 
             # Not a lock in the way: the folder itself cannot be written.
             if [ ! -e "$DEPLOY_BASE/.deploy.lock" ] && [[ "$error" != *"File exists"* ]]; then
+                full_disk_stops "$1"
                 fail "cannot write to $DEPLOY_BASE (disk full, quota or permissions)" \
                     "df -h $DEPLOY_BASE; ls -ld $DEPLOY_BASE"
             fi
@@ -868,8 +869,19 @@ acquire_lock() {
     if ! printf '%s %s %s\n' "$$" "$(date +%s)" "$1" 2>/dev/null > "$LOCK_DIR/owner.$$" \
         || ! mv "$LOCK_DIR/owner.$$" "$LOCK_DIR/owner" 2>/dev/null; then
         LOCK_DIR=""
+        full_disk_stops "$1"
         fail "lost the lock to another deploy while taking it" "deploy ${PROJECT:+$PROJECT }status"
     fi
+}
+
+# When run $1 is a deploy that cannot write its lock: names low free space as the cause, if it is,
+# in the error, the log and the alert.
+full_disk_stops() {
+    [ "$1" = deploy ] || return 0
+    ACTION=deploy
+    STAGE="free space"
+    require_free_space deploying
+    ACTION=""
 }
 
 # Removes the lock folder $1 when it is stale. Only one run at a time does: the one that makes the
@@ -2597,13 +2609,9 @@ deploy() {
     refuse_current_folder
     refuse_if_frozen
     require_check_url
-    # Before the lock, so a full disk is named as such. Logged, as it stops a deploy.
-    ACTION=deploy
-    STAGE=clone
-    require_free_space deploying
-    ACTION=""
     acquire_lock deploy
     ACTION=deploy
+    STAGE=clone
 
     mkdir -p "$DEPLOY_BASE/releases"
     PREVIOUS_RELEASE="$(current_release)"
@@ -2661,6 +2669,11 @@ deploy() {
             return
         fi
     fi
+
+    # Only now there is something to build. Logged, as it stops a deploy.
+    STAGE="free space"
+    require_free_space deploying
+    STAGE=clone
 
     stamp="$(date -u +%Y%m%d-%H%M%S)"
 

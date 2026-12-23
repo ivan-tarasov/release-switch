@@ -4670,4 +4670,112 @@ grep -qE "rollback@s1 +$s1_live +ok" "$WORK/slot.log" || fail "slot log does not
 [ "$(wc -l < "$BASE/deploy.log")" = "$prod_log" ] || fail "slot commands wrote to the production deploy.log"
 check "--branch=, --pr= and -y deployed slots; down, up, rollback and log worked on s1 in both forms; production is unchanged"
 
+step "Cron: a project of its own, whose backup() keeps the newest 5 like the README sample"
+CRON="$WORK/cron"
+CRON_BASE="$CRON/www"
+CRON_REPO="$CRON/remote.git"
+mkdir -p "$CRON_BASE/shared/data"
+cp "$BASE/shared/.env" "$CRON_BASE/shared/.env"
+# Only the branch, no tags: a repo with release tags warns about each commit without one.
+git clone --quiet --branch develop "file://$REPO" "$CRON/src"
+git init --quiet --bare "$CRON_REPO"
+git -C "$CRON/src" remote set-url origin "file://$CRON_REPO"
+# A failing build damages the database first, as a broken migration does.
+cat >> "$CRON/src/deploy.conf" <<'CONF'
+
+backup() {
+    local dir="$DEPLOY_BASE/shared/backups" name
+    mkdir -p "$dir"
+    cp "$DEPLOY_BASE/shared/data/db" "$dir/$RELEASE_NAME"
+    for name in $(ls -1 "$dir" | sort -r | tail -n +6); do
+        rm -f "${dir:?}/${name:?}"
+    done
+    touch backed_up
+}
+
+build() {
+    [ -z "${FIXTURE_FAIL_BUILD:-}" ] || printf 'damaged\n' > "$DEPLOY_BASE/shared/data/db"
+    [ -z "${FIXTURE_FAIL_BUILD:-}" ]
+    printf '%s\n' "$RELEASE_NAME" > built
+    mkdir -p cache
+}
+CONF
+git -C "$CRON/src" -c user.name=test -c user.email=test@example.com commit --quiet -am "cron project"
+git -C "$CRON/src" push --quiet origin develop
+printf 'good\n' > "$CRON_BASE/shared/data/db"
+# The URL is the other project: up, whatever this one does, so its own release is not checked.
+cat > "$WORK/projects/cron.env" <<CONF
+DEPLOY_BASE="$CRON_BASE"
+CHECK_URL="http://127.0.0.1:$PORT/"
+CHECK_VERSION=0
+REPO_URL="file://$CRON_REPO"
+STAGING_SERVERS=1
+STAGING_URL="http://127.0.0.1:$PORT/"
+CONF
+# shellcheck disable=SC2016 # Expanded by the engine's sh -c, not here.
+cron_alert='printf "%s|%s|%s\n" "$NOTIFY_EVENT" "$NOTIFY_STATUS" "$NOTIFY_TEXT" >> "$ALERTS"'
+
+# A run as cron starts it. Sets CRON_CODE; its output is in cron.out and cron.err.
+cron_run() {
+    CRON_CODE=0
+    next_second
+    NOTIFY_CMD="${NOTIFY_CMD-$cron_alert}" deploy cron --quiet > "$WORK/cron.out" 2> "$WORK/cron.err" < /dev/null || CRON_CODE=$?
+}
+
+# Fails unless the last cron run exited with $1, printed nothing (silent) or something (loud, $2),
+# and the alerts and the log lines are now $3 and $4 in all. $5 names the run.
+cron_expect() {
+    local out=silent alerts lines
+    [ ! -s "$WORK/cron.out" ] && [ ! -s "$WORK/cron.err" ] || out=loud
+    # An alert that lists commits has more lines.
+    alerts="$(grep -c "^deploy|" "$ALERTS")" || true
+    lines="$(wc -l < "$CRON_BASE/deploy.log" | tr -d ' ')"
+    [ "$CRON_CODE $out $alerts $lines" != "$1 $2 $3 $4" ] || return 0
+    cat "$WORK/cron.err" "$ALERTS" "$CRON_BASE/deploy.log" >&2
+    fail "$5: exit, output, alerts and log lines are $CRON_CODE $out $alerts $lines, not $1 $2 $3 $4"
+}
+
+# Empties the alerts and the log, so the counts of cron_expect start at 0.
+cron_reset() {
+    : > "$ALERTS"
+    : > "$CRON_BASE/deploy.log"
+}
+
+cron_live() {
+    basename "$(readlink "$CRON_BASE/current")"
+}
+
+cron_reset
+cron_run
+cron_expect 0 silent 0 1 "the first deploy"
+check "live: $(cron_live)"
+
+step "Cron: low free space stops a deploy only when there is something to build"
+cron_reset
+live="$(cron_live)"
+MIN_FREE_MB=999999999 cron_run
+cron_expect 0 silent 0 0 "low free space with nothing new"
+REPO="$CRON_REPO" commit "cron space"
+MIN_FREE_MB=999999999 cron_run
+cron_expect 1 loud 1 1 "low free space with a new commit"
+grep -q "^deploy|failed|cron: deploy -: failed: free space (only .* free on the disk of " "$ALERTS" \
+    || fail "the alert does not name the free space: $(cat "$ALERTS")"
+[ "$(cron_live)" = "$live" ] || fail "a deploy with low free space switched"
+[ ! -d "$CRON_BASE/.deploy.lock" ] || fail "a deploy with low free space left its lock"
+# A disk so full that not even the lock fits: a mkdir on PATH that refuses it.
+mkdir "$CRON/full"
+cat > "$CRON/full/mkdir" <<'CONF'
+#!/bin/sh
+case "$*" in *.deploy.lock) echo "mkdir: No space left on device" >&2; exit 1 ;; esac
+exec /bin/mkdir "$@"
+CONF
+chmod +x "$CRON/full/mkdir"
+code=0
+PATH="$CRON/full:$PATH" MIN_FREE_MB=999999999 deploy cron > /dev/null 2> "$WORK/cron.err" || code=$?
+[ "$code" = 1 ] || fail "a deploy that cannot take its lock exited with $code"
+grep -q "under MIN_FREE_MB" "$WORK/cron.err" || fail "a full disk that stops the lock is not named: $(cat "$WORK/cron.err")"
+check "nothing new: quiet; a new commit: fails with an alert that names the free space"
+
+rm -rf "${CRON:?}" "$WORK/projects/cron.env"
+
 printf '\nAll deploy tests passed.\n'

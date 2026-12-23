@@ -131,6 +131,10 @@ no alert, write no log line and, with `--quiet`, print nothing. They still exit 
 `deploy example` by hand to see the whole error. `deploy ok again (was failed: clone)` says the
 problem is over. To be told again, remove `<base>/.deploy-failed`.
 
+An unreachable repo (`failed: clone`) and a missing `DEPLOY_BRANCH` (`failed: branch not found`) are
+two problems, each with its own alert. A `--ref`, `--branch` or `--pr` you name that is not in the
+repo fails and alerts too, but it is not a problem of the plain deploy: cron does not remember it.
+
 ## Cannot clone or fetch the repo
 
 ```
@@ -141,8 +145,11 @@ Try: git ls-remote git@github-example:owner/example.git, and check REPO_URL, the
 The server cannot read the repo. Run the `git ls-remote` from the hint. If it fails, check
 `REPO_URL` in `projects/example.env`, the deploy key and the `Host` entry in `~/.ssh/config` (see
 [Adding a project](../README.md#adding-a-project)). A staging slot says
-`could not fetch PR #N from <repo>` for the same cause. A wrong name says
-`no branch <name> in the repo` or `no tag, branch or commit <ref> in the repo`.
+`could not fetch PR #N from <repo>` for the same cause, `--branch` and `--pr` say
+`could not read <repo>`, and `--ref` may say `could not check out <ref> from <repo>`. A wrong name says
+`no branch <name> in the repo`, `no pull request #N in the repo` or
+`no tag, branch or commit <ref> in the repo`. When `no branch <name> in the repo` comes from a plain
+deploy, the project's own branch is gone: check `DEPLOY_BRANCH`, or give the slot another branch.
 
 ## Unknown release in rollback
 

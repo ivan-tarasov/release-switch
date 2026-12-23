@@ -4835,6 +4835,79 @@ cron_run
 [ "$(grep -c "^deploy|" "$ALERTS")" = 2 ] || fail "nothing new after NOTIFY_ON=all alerted: $(cat "$ALERTS")"
 check "low space, an unreachable repo: one alert, one log line, one ok again; a run without --quiet shows the error"
 
+step "Cron: a wrong --ref, --branch or --pr never hides an outage"
+cron_reset
+[ ! -e "$CRON_BASE/.deploy-failed" ] || fail "a failure is left from before"
+next_second
+if NOTIFY_CMD="$cron_alert" deploy cron --ref typo > /dev/null 2> "$WORK/cron.err"; then
+    fail "a wrong --ref deployed"
+fi
+grep -qxF "deploy: no tag, branch or commit typo in the repo" "$WORK/cron.err" || fail "no error for a wrong --ref"
+[ "$(grep -c "^deploy|failed|" "$ALERTS")" = 1 ] || fail "a wrong --ref did not alert"
+[ ! -e "$CRON_BASE/.deploy-failed" ] || fail "a wrong --ref changed what cron remembers"
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 2 2 "an unreachable repo after a wrong --ref"
+# A wrong name during a known outage: the outage stays known.
+next_second
+if deploy cron --ref typo > /dev/null 2>&1; then
+    fail "a wrong --ref deployed"
+fi
+REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 silent 2 3 "a known outage after a wrong --ref"
+cron_run
+cron_expect 0 silent 3 3 "the repo is back after a wrong --ref"
+
+# A slot keeps its own state. Its first deploy, with no cron before it.
+mkdir -p "$CRON/s1/shared/data"
+cp "$CRON_BASE/shared/.env" "$CRON/s1/shared/.env"
+for args in "--branch typo" "--pr 99"; do
+    next_second
+    # shellcheck disable=SC2086 # One argument per word.
+    if deploy cron@s1 $args > /dev/null 2> "$WORK/cron.err"; then
+        fail "a slot deployed with a wrong $args"
+    fi
+    grep -qE "^deploy: no (branch typo|pull request #99) in the repo" "$WORK/cron.err" || fail "no error for a wrong $args"
+    [ ! -e "$CRON/s1/.deploy-failed" ] || fail "a wrong $args changed what cron remembers"
+    # The repo does not answer: not called a wrong name, and remembered.
+    # shellcheck disable=SC2086 # One argument per word.
+    if REPO_URL="file://$CRON/nope.git" deploy cron@s1 $args > /dev/null 2> "$WORK/cron.err"; then
+        fail "a slot deployed $args from an unreachable repo"
+    fi
+    grep -qF "deploy: could not read file://$CRON/nope.git" "$WORK/cron.err" \
+        || fail "$args does not say the repo is unreachable: $(cat "$WORK/cron.err")"
+    grep -q "^failed: clone" "$CRON/s1/.deploy-failed" || fail "an outage with $args is not remembered"
+    rm -f "$CRON/s1/.deploy-failed"
+done
+rm -rf "${CRON:?}/s1"
+check "a wrong name alerts, but leaves the state; the outage after it alerts once"
+
+step "Cron: a missing DEPLOY_BRANCH and an unreachable repo are two problems"
+cron_reset
+DEPLOY_BRANCH=nope cron_run
+cron_expect 1 loud 1 1 "a missing branch, run 1"
+grep -qF "deploy: no branch nope in the repo" "$WORK/cron.err" || fail "no error for a missing branch: $(cat "$WORK/cron.err")"
+DEPLOY_BRANCH=nope cron_run
+cron_expect 1 silent 1 1 "a missing branch, run 2"
+# --force finds the same problem, and a good --ref does not end it.
+next_second
+if DEPLOY_BRANCH=nope NOTIFY_CMD="$cron_alert" deploy cron --force > /dev/null 2>&1; then
+    fail "--force deployed a missing branch"
+fi
+next_second
+DEPLOY_BRANCH=nope NOTIFY_CMD="$cron_alert" deploy cron --ref develop --force > /dev/null || fail "--ref failed"
+DEPLOY_BRANCH=nope cron_run
+cron_expect 1 silent 1 2 "a missing branch after --force and a good --ref"
+DEPLOY_BRANCH=nope REPO_URL="file://$CRON/nope.git" cron_run
+cron_expect 1 loud 2 3 "an unreachable repo after a missing branch"
+cron_run
+cron_expect 0 silent 3 3 "the branch and the repo are back"
+# git clones a tag in DEPLOY_BRANCH too.
+git -C "$CRON_REPO" tag cron-tag develop
+DEPLOY_BRANCH=cron-tag cron_run
+git -C "$CRON_REPO" tag -d cron-tag > /dev/null
+cron_expect 0 silent 3 4 "a tag in DEPLOY_BRANCH"
+check "a missing branch alerts once, and the outage after it too"
+
 step "Cron: an alert that could not be sent goes out on the next run"
 cron_reset
 NOTIFY_CMD="exit 3" REPO_URL="file://$CRON/nope.git" cron_run

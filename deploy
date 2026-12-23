@@ -1335,15 +1335,16 @@ write_failure() {
 TRIES_FILE=".deploy-tries"
 
 # Sets THIS_RESULT, how this deploy failed, and THIS_TRIES, the tries of its commit with this one:
-# 0 when it does not count. A failed clone or low free space is not the commit's fault, Ctrl-C
-# (exit status $1 is 130) is a person, and the live commit is never built again by cron.
+# 0 when it does not count. A broken deploy.conf is the commit's fault, like a failed build; a failed
+# clone or low free space is not. Ctrl-C (exit status $1 is 130) is a person, and the live commit is
+# never built again by cron.
 this_failure() {
     THIS_RESULT="failed: $STAGE"
     THIS_TRIES=0
     [ "$SWITCHED" -eq 0 ] && [ -n "$DEPLOY_SHA" ] && [ "${1:-1}" -ne 130 ] || return 0
 
     case "$STAGE" in
-        preflight | backup | build | verify | switch) ;;
+        deploy.conf | preflight | backup | build | verify | switch) ;;
         *) return 0 ;;
     esac
 
@@ -1860,10 +1861,48 @@ conf_clashes() (
     done
 )
 
+# Prints why deploy.conf $1 does not load, or nothing when it does: what bash says, from its first
+# line that names the file ("line 2: syntax error ..."), or the exit code. Loads it in a subshell:
+# an error while loading ends the shell, and with an EXIT trap bash 3.2 may then exit with 0. Not
+# with bash -n: that refuses a good file which turns extglob on first.
+conf_problem() {
+    local text status named
+
+    set +e
+    text="$(conf_trial "$1" 2>&1)"
+    status=$?
+    set -e
+    [ "${text##*$'\n'}" != loaded ] || return 0
+
+    named="$(grep -nF -m1 -- "$1: " <<< "$text" | cut -d: -f1)" || true
+    text="$(printf '%s\n' "$text" | tail -n "+${named:-1}")"
+    text="${text//"$1: "/}"
+    printf '%s\n' "${text:-it stops with exit code $status}"
+}
+
+# Loads deploy.conf $1 like load_conf, and ends its output with "loaded" when it got to the end.
+conf_trial() {
+    set -eu
+    SHARED=()
+    COPY_FROM_LIVE=()
+    CLEAR_PATHS=()
+    unset -f preflight backup build verify after_switch failed after_rollback cache
+    # shellcheck source=/dev/null
+    . "$1" > /dev/null
+    printf '\nloaded'
+}
+
 # Reads deploy.conf of a release: SHARED and the step functions.
 load_conf() {
-    local clashes
+    local problem clashes
     [ -f "$1/deploy.conf" ] || fail "$DEPLOY_BRANCH has no deploy.conf" "add one to the repo, see README.md#deployconf"
+
+    problem="$(conf_problem "$1/deploy.conf")"
+    if [ -n "$problem" ]; then
+        # All that bash said, when it is more than the line in the error.
+        [ "$problem" = "${problem%%$'\n'*}" ] || show_git_error "$problem"
+        fail "deploy.conf does not load: ${problem%%$'\n'*}"
+    fi
 
     clashes="$(conf_clashes "$1/deploy.conf")"
     [ -z "$clashes" ] \
@@ -2743,7 +2782,7 @@ follow_branch() {
     fi
 }
 
-# Prints what git said ($1), redacted, as it may show the URL with its token.
+# Prints what git or bash said ($1), redacted, as it may show the URL with its token.
 show_git_error() {
     [ -n "$1" ] || return 0
     mute_known_failure
@@ -3021,7 +3060,9 @@ deploy() {
     # The project sends this as the X-App-Version header.
     printf '%s\n' "$NEW_RELEASE" > "$RELEASE_DIR/RELEASE"
 
+    STAGE=deploy.conf
     load_conf "$RELEASE_DIR"
+    STAGE=clone
     check_shared_paths ${SHARED[@]+"${SHARED[@]}"}
     clear_paths
     link_shared
@@ -3154,7 +3195,7 @@ show_rollback_plan() {
 }
 
 rollback() {
-    local name="" arg live target note sha dry_run=0
+    local name="" arg live target note sha problem dry_run=0
 
     for arg in "$@"; do
         case "$arg" in
@@ -3234,7 +3275,11 @@ rollback() {
     export RELEASE_DIR RELEASE_NAME
 
     if [ -f "$RELEASE_DIR/deploy.conf" ]; then
-        if [ -n "$(conf_clashes "$RELEASE_DIR/deploy.conf")" ]; then
+        problem="$(conf_problem "$RELEASE_DIR/deploy.conf")"
+
+        if [ -n "$problem" ]; then
+            warn "not running after_rollback: deploy.conf of $target does not load: ${problem%%$'\n'*}"
+        elif [ -n "$(conf_clashes "$RELEASE_DIR/deploy.conf")" ]; then
             warn "not running after_rollback: deploy.conf of $target uses names of the engine"
         else
             load_conf "$RELEASE_DIR"

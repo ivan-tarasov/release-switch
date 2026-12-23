@@ -60,6 +60,22 @@ The deployed branch has no `deploy.conf` in the repo root. Add one with at least
 `deploy.conf has no build step`. `init` says
 `<checkout> has no deploy.conf; update it to a commit that has one`: pull the checkout first.
 
+## deploy.conf does not load
+
+```
+deploy: deploy.conf does not load: line 12: syntax error near unexpected token `}'
+deploy: deploy.conf does not load: it stops with exit code 1
+```
+
+`deploy.conf` has a syntax error, or a command outside its functions fails: the engine loads it with
+`set -eu`, so an unset variable or a failed command there stops it. The error has the line when bash
+gives one. Nothing was built, and the old release stays live. Fix the file and push. A deploy also
+stops when the file has no `build()` step or uses names of the engine. Each of these counts as a
+failed try of the commit, at the stage `deploy.conf`: after 3, plain deploys skip it (see
+[A deploy says a commit failed its check](#a-deploy-says-a-commit-failed-its-check)). `down`, `up`
+and `cache` stop with the same error when the live release has such a file. A rollback only warns
+that it does not run `after_rollback`.
+
 ## A step failed or ran too long
 
 ```
@@ -109,7 +125,8 @@ with the same hint. The rollback stands; check the site.
 
 A plain `deploy` (no `--force`, no `--ref`) found that the newest commit of the branch broke the
 site before (its site check failed and the deploy switched back, or a plain `rollback` left it), or
-failed 3 times before the switch, in `preflight`, `backup`, `build` or `verify`.
+failed 3 times before the switch: a `deploy.conf` that does not load, `preflight`, `backup`, `build`,
+`verify` or the switch itself.
 It builds nothing and exits with 0, like "Nothing new", so cron does not break the site, or build and
 back up for nothing, every run;
 with `--quiet` it prints nothing. `status` shows it on a `Skips:` line, and `status --all` and the

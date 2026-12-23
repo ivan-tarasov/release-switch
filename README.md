@@ -171,10 +171,10 @@ Each project has a base folder on the server:
 3. stops if the newest commit of the branch is already live, so no empty release pushes a good one
    out (`--force` builds it anyway). It also stops, with exit 0, if that commit failed its site
    check (the deploy switched back), was rolled back by a plain `rollback`, or failed 3 times before
-   the switch (`preflight`, `backup`, `build` or `verify`), so cron does not break the site or build
-   the same broken commit every run. A failed clone or low disk space is not a try. `--force` and
-   `--ref` build it anyway; a good deploy of the branch tip (plain or `--force`, not `--ref`) clears
-   the list in `.skip-commits` and the tries in `.deploy-tries`;
+   the switch (a `deploy.conf` that does not load, `preflight`, `backup`, `build`, `verify` or the
+   switch itself), so cron does not break the site or build the same broken commit every run. A
+   failed clone or low disk space is not a try. `--force` and `--ref` build it anyway; a good deploy
+   of the branch tip (plain or `--force`, not `--ref`) clears the list in `.skip-commits` and the tries in `.deploy-tries`;
 4. stops if the disk has less than `MIN_FREE_MB` free, then clones the newest commit of the branch
    into `releases/.building-<stamp>`, renames it to its final name with a `.building` file in it, and writes its name to `RELEASE` in the release root.
    The build runs under the final name, as Laravel caches keep absolute paths; the `.building`
@@ -455,8 +455,8 @@ A commit whose site check failed, or that a plain `rollback` left, is not built 
 cron run: the deploy that failed already sent its alert, and building it again would only break the
 site again. Cron deploys again once a new commit lands on the branch (see
 [A deploy says a commit failed its check](docs/troubleshooting.md#a-deploy-says-a-commit-failed-its-check)).
-A commit that fails before the switch (say in `build` or `verify`) is tried 3 times, as a retry may
-pass; the 3rd failure sends an alert that says cron gave up.
+A commit that fails before the switch (say in `build`, or with a broken `deploy.conf`) is tried
+3 times, as a retry may pass; the 3rd failure sends an alert that says cron gave up.
 
 ### Project menu
 

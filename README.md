@@ -157,6 +157,8 @@ Each project has a base folder on the server:
   current -> releases/<name>                      the live release; the web server serves current/public
   deploy.log                                      one line per deploy and rollback, with the result
   deploy-failed.log                               the output of the last step that failed
+  .deploy-failed                                  the last deploy failure, so cron alerts once (see [Alerts](#alerts))
+  .deploy-tries                                   failed tries before the switch, by commit (see step 3 below)
   .skip-commits                                   commits a plain deploy skips (see step 3 below)
 ```
 
@@ -168,12 +170,13 @@ Each project has a base folder on the server:
    60 seconds (a deploy died while taking it). The removal is safe when two deploys race for it;
 3. stops if the newest commit of the branch is already live, so no empty release pushes a good one
    out (`--force` builds it anyway). It also stops, with exit 0, if that commit failed its site
-   check (the deploy switched back) or was rolled back by a plain `rollback`, so cron does not
-   break the site again every run. `--force` and `--ref` build it anyway; a good deploy of the
-   branch tip (plain or `--force`, not `--ref`) clears the list in `.skip-commits`. A failure before the switch (a build or `verify`
-   step) adds nothing: the site never went down, and a retry may pass;
-4. clones the newest commit of the branch into `releases/.building-<stamp>`, renames it to its
-   final name with a `.building` file in it, and writes its name to `RELEASE` in the release root.
+   check (the deploy switched back), was rolled back by a plain `rollback`, or failed 3 times before
+   the switch (`preflight`, `backup`, `build` or `verify`), so cron does not break the site or build
+   the same broken commit every run. A failed clone or low disk space is not a try. `--force` and
+   `--ref` build it anyway; a good deploy of the branch tip (plain or `--force`, not `--ref`) clears
+   the list in `.skip-commits` and the tries in `.deploy-tries`;
+4. stops if the disk has less than `MIN_FREE_MB` free, then clones the newest commit of the branch
+   into `releases/.building-<stamp>`, renames it to its final name with a `.building` file in it, and writes its name to `RELEASE` in the release root.
    The build runs under the final name, as Laravel caches keep absolute paths; the `.building`
    file goes right before the switch. A commit under 5 minutes old with no release tag yet, in a repo
    that has release tags, waits up to `RELEASE_WAIT` seconds for its tag (see below);
@@ -188,7 +191,8 @@ Each project has a base folder on the server:
 9. deletes all but the last `KEEP_RELEASES` releases, and any `.failed-*` folder. It always keeps
    the release that was live before this deploy, since requests may still run in it; that one can
    go on the next deploy. It also keeps the rollback target. `deploy <project> prune` does the
-   same without a deploy.
+   same without a deploy. A deploy that fails deletes the `.failed-*` folders too, but the newest, so
+   they do not pile up while deploys keep failing.
 
 If a step before the switch fails, the new folder is deleted and the old release stays live.
 When a deploy fails after `deploy.conf` was loaded, its `failed()` step runs once (see
@@ -264,7 +268,8 @@ Staging (see [Staging](#staging)):
 Commands:
   deploy [--ref <ref>] [--force] [--no-wait] [--yes] [--quiet]
                     Build the newest commit and switch to it (the default). Stops if that commit
-                    is already live, failed its site check or was rolled back, unless --force.
+                    is already live, failed its site check, was rolled back or failed 3 times
+                    before the switch, unless --force.
                     On a terminal --force asks first; --yes skips that. --no-wait does not wait
                     for the release tag of a new commit. --ref deploys a tag, branch or commit
                     instead, e.g. --ref v2026.11.18, to go back to a release that rollback no
@@ -422,7 +427,7 @@ question. Without a terminal (cron, pipes, `slots update`, `stage`) they never a
 `--quiet` (or `-q`) prints only warnings and errors, with their `Try:` hint, so cron mails only
 problems. It works with any command, wherever it is on the line. A quiet run shows no `==>` lines,
 no rails, no step times and no `ok` lines from `check`; a skipped deploy (nothing new, or a commit
-that failed its check or was rolled back) prints nothing. The output of `deploy.conf` steps shows only when a step fails, and is kept in
+that failed its check, was rolled back or failed 3 times) prints nothing. The output of `deploy.conf` steps shows only when a step fails, and is kept in
 `<base>/deploy-failed.log` (see [A step failed or ran too long](docs/troubleshooting.md#a-step-failed-or-ran-too-long)). A problem the run carries
 on past (a failing `after_switch` or `PHP_RELOAD_CMD`), and the removal of a stale lock, become
 warnings. On a terminal, questions still show; without one it never asks. The bare `deploy` menu
@@ -431,7 +436,8 @@ ignores `--quiet`.
 Two refusals print nothing with `--quiet`, so cron does not mail every 10 minutes during a planned
 freeze or a long manual deploy: a frozen project (deploy, rollback), and a lock held by another run
 that is still alive (deploy, rollback, `down`, `up`, `cache`, `prune`, `free`, `copy-from`). The exit code
-stays 1. Both still show in `status` and `check`. A stale lock, a lock with no owner, a stale lock
+stays 1. So does a deploy that fails the same way as the last run (see [Alerts](#alerts)), when no
+terminal is there; without `--quiet`, or with `--force`, the whole error always shows. A freeze and a lock still show in `status` and `check`. A stale lock, a lock with no owner, a stale lock
 removal that stopped half way and a base folder that cannot be written still print: they need a
 person.
 
@@ -448,8 +454,9 @@ held for 30 min or more, does not skip them.
 A commit whose site check failed, or that a plain `rollback` left, is not built again by the next
 cron run: the deploy that failed already sent its alert, and building it again would only break the
 site again. Cron deploys again once a new commit lands on the branch (see
-[A deploy says a commit failed its check](docs/troubleshooting.md#a-deploy-says-a-commit-failed-its-check)). A build or
-`verify` failure does not count: the site never went down, so the next run tries again.
+[A deploy says a commit failed its check](docs/troubleshooting.md#a-deploy-says-a-commit-failed-its-check)).
+A commit that fails before the switch (say in `build` or `verify`) is tried 3 times, as a retry may
+pass; the 3rd failure sends an alert that says cron gave up.
 
 ### Project menu
 
@@ -753,7 +760,7 @@ Set in `projects/<project>.env` (plain `KEY=value` lines, read by bash) or as en
 | `OPCACHE_RESET_DIR` | none | Web root inside a release, like `public`. Turns on the OPcache reset through the web after each switch (see [OPcache](#opcache)) |
 | `STEP_TIMEOUT` | `600` | Seconds a `deploy.conf` step (including `health()`, `down()`, `up()` and `cache()`) may run. A step that runs longer is stopped with all it started, and fails like any failed step. `0` for no limit |
 | `DISK_LIMIT` | none | Largest size of the base folder, like `2G`, `500M`, `1.5G` or plain bytes. `check` fails when the folder is bigger; a deploy only warns, as prune may bring it back down. On shared hosting the account quota can differ from `df`, so set it yourself. It has a cost: with it set, every `check` and `status` runs `du` over the whole base folder; without it they only read free space from `df` |
-| `MIN_FREE_MB` | `500` | Free space in MB the disk of the base folder must have. `check` fails under it, and `deploy` and `copy-from` stop before they write anything. `0` to turn it off |
+| `MIN_FREE_MB` | `500` | Free space in MB the disk of the base folder must have. `check` fails under it, and `copy-from` and a `deploy` with something to build stop before they write anything. `0` to turn it off |
 | `BACKUP_DIR` | `shared/backups` | Folder the site writes its backups to. A relative path is under the base folder. `status` shows its newest file, when the folder exists (see [Backups](#backups)) |
 | `BACKUP_MAX_AGE` | none | Hours the newest file in `BACKUP_DIR` may be old. With it set, `check` fails when that file is older, or empty, or when there is none. Off when empty |
 | `MIGRATIONS_DIR` | `database/migrations` | Migrations folder inside a release. Before a rollback switches, it warns when the target lacks files the live release has there, as data is not reverted. A hint only: it never stops the rollback. Empty to turn it off |
@@ -810,6 +817,15 @@ With `NOTIFY_URL` or `NOTIFY_CMD` set, the engine sends an alert when a deploy o
 when a rollback runs, and when the result of `check` changes (once when it fails, once when it is
 ok again, so a cron check does not repeat itself). An alert that cannot be sent only warns; a
 `check` alert that cannot be sent goes out again on the next run.
+
+A deploy that keeps failing on cron tells each problem once: one alert and one log line when the
+stage or the commit changes, nothing while they stay the same, and one `deploy ok again` when a
+deploy works or has nothing to build. With `NOTIFY_ON=all` the alert of the good deploy says it. A
+failed site check and a rollback always alert. Like for `check`, an alert that cannot be sent goes
+out again on the next run; a problem that was over before its alert went out sends no `ok again`. The
+last failure is in `<base>/.deploy-failed`; when that file cannot be
+written, each run alerts.
+
 The alert goes out even when `deploy.log` cannot be written (a full or read-only disk). A missing
 base folder is a `check` problem too; `check` never makes the folder, and keeps its state in
 `projects/.<project>.check-failed` until the folder is back.
@@ -824,7 +840,7 @@ anything else, like local mail:
 NOTIFY_CMD='printf "%s\n" "$NOTIFY_TEXT" | mail -s "deploy alert" you@example.com'
 ```
 
-`NOTIFY_URL` gets JSON like this. `status` is `ok`, `failed`, `rolled back` (a rollback, or a deploy
+`NOTIFY_URL` gets JSON like this. `status` is `ok` (also for `ok again`), `failed`, `rolled back` (a rollback, or a deploy
 whose check failed and switched back), `problem` (a failed `check`) or `test` (the test alert of
 `check --setup`). `commits` lists up to 20 commits the deploy ships, newest first, with full shas,
 and is empty when unknown. `check` alerts only fill `project`, `event`, `status`, `release` (the
@@ -1118,11 +1134,14 @@ has its own database; skip it there with `[ -z "$DEPLOY_SLOT" ] || return 0`. It
 a deploy has nothing new or stops before the build. On shared hosting, mind the disk quota: each
 dump counts, so keep few. `--single-transaction` dumps InnoDB tables without locking them, but
 MyISAM tables stay locked for the whole dump. A big dump also needs to fit in `STEP_TIMEOUT`.
+Each failed try of a commit makes a dump too. Keep 5 or more: a commit is tried 3 times, so the dump
+from before its first try is still there after the last one. More broken commits in a row, or
+`--force`, add dumps and can still push it out.
 To undo a migration, roll back and load the dump of the release that ran it:
 `gunzip < shared/backups/<release>.sql.gz | mysql <database>`.
 
 For a SQLite database, this `backup()` makes the copy with SQLite itself, so it is safe while the
-site writes, checks it, and keeps the last 5. It opens the database read-only, so the backup never
+site writes, checks it, and keeps the last 5 (not fewer, for the reason above). It opens the database read-only, so the backup never
 changes it. It uses `VACUUM INTO` (SQLite 3.28+, `pdo_sqlite`), else `SQLite3::backup()` (PHP 7.4+,
 `sqlite3`):
 
